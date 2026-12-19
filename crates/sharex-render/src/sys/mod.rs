@@ -2,6 +2,61 @@
 
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_skia;
+
+/// Decorations shared by Combine and the boxed Compare result.
+pub enum CombineDecoration<'a> {
+    Caption {
+        text: &'a str,
+        center_x: u32,
+        top: u32,
+        height: u32,
+        column_width: u32,
+        size: f32,
+        argb: u32,
+    },
+    Number {
+        number: usize,
+        image_x: u32,
+        image_y: u32,
+        title_size: f32,
+    },
+}
+
+/// Whether the renderer shipped with the Windows portable editor is available.
+pub fn has_traninc_skia() -> bool {
+    #[cfg(target_os = "windows")]
+    return windows_skia::available();
+    #[cfg(not(target_os = "windows"))]
+    false
+}
+
+/// Draw one TRANINC decoration with native Skia. When absent, the caller can
+/// use its portable renderer. A failed draw leaves the image intact.
+pub fn draw_combine_decoration(
+    image: &mut image::RgbaImage,
+    decoration: CombineDecoration<'_>,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    return windows_skia::draw(image, decoration).is_some();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (image, decoration);
+        false
+    }
+}
+
+/// Native grayscale mask for centered, single-line Segoe UI Bold captions.
+pub fn caption_mask(title: &str, size: f32, width: u32, height: u32) -> Option<tiny_skia::Pixmap> {
+    #[cfg(target_os = "windows")]
+    return windows::caption_mask(title, size, width, height);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, size, width, height);
+        None
+    }
+}
 
 /// Whether the family list leaves out the families whose names start with a dot: CoreText's list on Apple systems
 /// does, as those are the system's private families (`.SF NS`, `.ADT Slab Numeric`), which can't be asked for by name.

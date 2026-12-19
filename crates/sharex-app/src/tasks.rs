@@ -242,10 +242,19 @@ fn open_task_editor(image: image::RgbaImage, task: &TaskSettings, background: bo
     };
     // Upload file (Ctrl+U) with Process images during file upload gets here inside the main window's update.
     crate::photo_editor::on_target_screen(cx, move |screen, cx| {
+        let anchor = crate::actions_toolbar::capture_anchor(cx);
+        let screen = anchor.map(|(target, _)| target).or(screen);
         crate::photo_editor::open_in_front(cx, |cx| {
             let opening = sharex_editor::open_editor_task(image, options, config, screen, cx, done);
-            cx.spawn(async move |_| {
+            cx.spawn(async move |cx| {
                 let opened = opening.await;
+                if let (Ok(editor), Some((_, bar))) = (&opened, anchor) {
+                    // Like TRANINC's EnsureOnAnchorScreen, also check a newly
+                    // created window after the platform has placed it.
+                    // Native monitor changes send synchronous DPI messages. Move outside the GPUI update.
+                    let handle = cx.update(|cx| editor.update(cx, |_, w, _| crate::platform::native_handle(w)));
+                    if let Ok(handle) = handle { crate::sys::follow_capture_toolbar(handle, bar); }
+                }
                 if let Err(e) = &opened {
                     log::error!("opening the editor failed: {e:#}");
                 }
@@ -1341,7 +1350,7 @@ mod tests {
         assert!(should_record_history(&state));
         let normal_target = capture_save_target(&state.paths, &state.config, &task, &metadata, &file_name, true);
         match normal_target {
-            Some(ExistingFile::Use(path)) => assert!(path.starts_with(personal.join("Screenshots")), "{}", path.display()),
+            Some(ExistingFile::Use(path)) => assert!(path.starts_with(state.paths.screenshots_parent_folder(&state.config)), "{}", path.display()),
             other => panic!("expected screenshots target outside sandbox, got {other:?}"),
         }
 

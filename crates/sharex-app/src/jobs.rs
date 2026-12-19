@@ -294,6 +294,7 @@ pub enum CaptureKind {
 /// (`autoHideForm`, a capture started from the main window's Capture menu) the main window is hidden first; hotkeys
 /// and the tray menu leave it as it is.
 pub fn capture(kind: CaptureKind, task: TaskSettings, auto_hide: bool, cx: &mut App) {
+    let restore_editor = crate::actions_toolbar::hide_editor_for_capture(cx);
     let capture_settings = task.capture();
     let delay = capture_settings.screenshot_delay.max(0.0);
     {
@@ -323,7 +324,7 @@ pub fn capture(kind: CaptureKind, task: TaskSettings, auto_hide: bool, cx: &mut 
             && !sharex_tools::inspect_window::is_active_window_fullscreen()
             && sharex_capture::desktop_icons_visible()
             && sharex_capture::set_desktop_icons_visible(false);
-        if hide || icons_hidden {
+        if hide || icons_hidden || restore_editor {
             cx.background_executor().timer(Duration::from_millis(250)).await;
         }
         // `CaptureWindow.Execute`: a minimized window is restored and given 250 ms, an inactive one activated and
@@ -349,7 +350,7 @@ pub fn capture(kind: CaptureKind, task: TaskSettings, auto_hide: bool, cx: &mut 
         }
         let _ = cx.update(|cx| {
             let overlay = opens_overlay(kind, cx);
-            run_capture(kind, task, hide, cx);
+            run_capture(kind, task, hide, restore_editor, cx);
             if auto_hide_notification {
                 crate::notification::release(cx);
             }
@@ -467,7 +468,7 @@ fn opens_overlay(kind: CaptureKind, cx: &App) -> bool {
 
 /// With `restore_main_window` (the main window was hidden for this capture), a capture without an overlay brings the
 /// window back to the front once the screen and the foreground window have been read.
-fn run_capture(kind: CaptureKind, mut task: TaskSettings, restore_main_window: bool, cx: &mut App) {
+fn run_capture(kind: CaptureKind, mut task: TaskSettings, restore_main_window: bool, restore_editor: bool, cx: &mut App) {
     // `CaptureBase.Capture`: "Only apply effects to region capture" leaves the effects out of every other capture.
     if task.image().image_effect_only_region_capture && !matches!(kind, CaptureKind::Region | CaptureKind::LastRegion) {
         task.after_capture_job.set(sharex_core::AfterCaptureTasks::AddImageEffects, false);
@@ -477,6 +478,7 @@ fn run_capture(kind: CaptureKind, mut task: TaskSettings, restore_main_window: b
         Err(e) => {
             log::error!("capture failed: {e:#}");
             sharex_capture::profile::finish("capture failed");
+            if restore_editor { crate::actions_toolbar::restore_editor(cx); }
             return;
         }
     };
@@ -492,6 +494,7 @@ fn run_capture(kind: CaptureKind, mut task: TaskSettings, restore_main_window: b
         sharex_capture::profile::finish("capture done (no overlay)");
     }
     let finish = move |image: Option<image::RgbaImage>, meta: TaskMetadata, task: TaskSettings, cx: &mut App| {
+        if restore_editor { crate::actions_toolbar::restore_editor(cx); }
         // `CaptureBase`'s `finally`: a main window hidden for the capture comes back to the front before the after
         // capture tasks run, so a window they open comes in front of it. Region Capture's overlay keeps the keyboard
         // instead (`capture`).
@@ -562,9 +565,9 @@ fn run_capture(kind: CaptureKind, mut task: TaskSettings, restore_main_window: b
                 });
                 finish(image, TaskMetadata::default(), task, cx);
             }
-            None => region_capture(screenshot, task, cx),
+            None => region_capture(screenshot, task, restore_editor, cx),
         },
-        CaptureKind::Region => region_capture(screenshot, task, cx),
+        CaptureKind::Region => region_capture(screenshot, task, restore_editor, cx),
     }
 }
 
@@ -693,7 +696,7 @@ fn classic_ruler_now(task: &TaskSettings, cx: &mut App) {
 
 /// Region Capture with the task's options (`CaptureRegion.ExecuteRegionCaptureAvaloniaAsync`); the selected regions
 /// become the last region.
-fn region_capture(screenshot: Screenshot, task: TaskSettings, cx: &mut App) {
+fn region_capture(screenshot: Screenshot, task: TaskSettings, restore_editor: bool, cx: &mut App) {
     let mut options = region_options(&task.capture().region_capture_options);
     options.allow_multiple_regions = true;
     options.enable_annotations = !task.advanced().region_capture_disable_annotation;
@@ -711,6 +714,7 @@ fn region_capture(screenshot: Screenshot, task: TaskSettings, cx: &mut App) {
     }
     let editor_options = task.image_editor_options();
     let result = sharex_region::start(screenshot, options, editor_options, cx, move |result, options, cx| {
+        if restore_editor { crate::actions_toolbar::restore_editor(cx); }
         save_region_options(&task, options, cx);
         if let Some(eo) = &options.editor_options {
             editor_options_saver(Some(task.clone()))(eo, cx);
@@ -761,6 +765,7 @@ fn region_capture(screenshot: Screenshot, task: TaskSettings, cx: &mut App) {
     });
     if let Err(e) = result {
         log::error!("region capture failed: {e:#}");
+        if restore_editor { crate::actions_toolbar::restore_editor(cx); }
         sharex_capture::profile::finish("region capture failed");
     }
 }

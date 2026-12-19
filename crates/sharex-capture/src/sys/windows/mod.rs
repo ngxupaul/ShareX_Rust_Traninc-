@@ -8,6 +8,7 @@ mod cursor;
 pub(crate) mod desktop_icons;
 pub(crate) mod display_names;
 mod grab;
+pub(crate) mod scroll_picker;
 mod transitions;
 mod wallpaper;
 mod window_list;

@@ -262,12 +262,21 @@ fn on_event(event: TrayIconEvent, cx: &mut App) {
         TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => left_double_click(cx),
         TrayIconEvent::Click { button: MouseButton::Middle, button_state: MouseButtonState::Up, .. } => {
             let job = AppState::get(cx).config.tray_middle_click_action;
-            crate::jobs::execute_job(job, None, cx);
+            execute_tray_action(job, cx);
         }
         TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, position, .. } => {
             crate::tray_menu::show((position.x as i32, position.y as i32), cx);
         }
         _ => {}
+    }
+}
+
+// A tray click restores the panel. Keep the keyboard shortcut's toggle behavior.
+fn execute_tray_action(job: HotkeyType, cx: &mut App) {
+    if job == HotkeyType::ToggleActionsToolbar {
+        crate::actions_toolbar::show(cx);
+    } else {
+        crate::jobs::execute_job(job, None, cx);
     }
 }
 
@@ -279,7 +288,7 @@ fn left_click(cx: &mut App) {
     let config = &AppState::get(cx).config;
     if config.tray_left_double_click_action == HotkeyType::None {
         let job = config.tray_left_click_action;
-        crate::jobs::execute_job(job, None, cx);
+        execute_tray_action(job, cx);
     } else if cx.has_global::<Tray>() {
         // Wait for the double click time to tell a single click from a double click.
         let at = Instant::now();
@@ -306,7 +315,7 @@ fn left_click_counting(cx: &mut App) {
     let waiting = cx.has_global::<Tray>() && cx.global::<Tray>().pending_click.is_some();
     if completes_double_click(waiting, job) {
         cx.global_mut::<Tray>().pending_click = None;
-        crate::jobs::execute_job(job, None, cx);
+        execute_tray_action(job, cx);
     } else {
         left_click(cx);
     }
@@ -320,7 +329,7 @@ fn left_double_click(cx: &mut App) {
         tray.ignore_clicks_until = Some(Instant::now() + double_click_time());
     }
     let job = AppState::get(cx).config.tray_left_double_click_action;
-    crate::jobs::execute_job(job, None, cx);
+    execute_tray_action(job, cx);
 }
 
 fn check_single_click(at: Instant, cx: &mut App) {
@@ -331,7 +340,7 @@ fn check_single_click(at: Instant, cx: &mut App) {
     if cx.global::<Tray>().pending_click == Some(at) {
         cx.global_mut::<Tray>().pending_click = None;
         let job = AppState::get(cx).config.tray_left_click_action;
-        crate::jobs::execute_job(job, None, cx);
+        execute_tray_action(job, cx);
     }
 }
 
@@ -773,7 +782,7 @@ mod linux {
                     TrayMessage::Activate => left_click_counting(cx),
                     TrayMessage::SecondaryActivate => {
                         let job = AppState::get(cx).config.tray_middle_click_action;
-                        crate::jobs::execute_job(job, None, cx);
+                        execute_tray_action(job, cx);
                     }
                     TrayMessage::Menu(generation, id) => {
                         let action = cx.try_global::<Actions>().and_then(|a| a.get(generation, id));

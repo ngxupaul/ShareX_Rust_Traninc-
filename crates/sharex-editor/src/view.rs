@@ -27,11 +27,13 @@ use std::sync::Arc;
 const CANVAS_MARGIN: f32 = 8.0;
 /// Selection handle diameter (`SelectionResizeNode`).
 use crate::annotation_canvas::{self, DoubleClick, HoverOutline};
+#[path = "board.rs"]
+mod board;
 use crate::annotation_layers::{AnnotationLayers, EffectTextures, LayerTarget, LayersFrame};
 use crate::scroll_bars::{Axis, Bar, Part, ScrollPress};
-const ZOOM_LEVELS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+const ZOOM_LEVELS: [f32; 12] = [0.05, 0.10, 0.15, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 /// The zoom range Zoom to Fit keeps to (`MainViewModel.MinZoom`, `MaxZoom`).
-const FIT_MIN_ZOOM: f32 = 0.25;
+const FIT_MIN_ZOOM: f32 = 0.05;
 const FIT_MAX_ZOOM: f32 = 4.0;
 
 /// The window's scale factor as the zoom divides it out: at least 0.01 (`MainViewModel.DpiScale`).
@@ -50,7 +52,7 @@ const FIT_MARGIN: f32 = 24.0;
 
 /// The zoom at which content of `content_w` x `content_h` image pixels fits a canvas of `canvas_w` x `canvas_h` window
 /// pixels less [`FIT_MARGIN`], in a window of `scale` device pixels per window pixel, at most `max_zoom` and within
-/// 25% to 400% (`EditorZoomController.ZoomToFit`: the fit ratio times `DpiScale`). Zoom to Fit magnifies up to 400%;
+/// 5% to 400% (`EditorZoomController.ZoomToFit`: the fit ratio times `DpiScale`). Zoom to Fit magnifies up to 400%;
 /// on open the most is 100%, so an image that fits is not magnified.
 fn fit_zoom(canvas_w: f32, canvas_h: f32, content_w: f32, content_h: f32, scale: f32, max_zoom: f32) -> f32 {
     let (w, h) = ((canvas_w - FIT_MARGIN).max(1.0), (canvas_h - FIT_MARGIN).max(1.0));
@@ -164,8 +166,19 @@ impl Default for PanelTransitions {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AfterSave {
+    User,
+    CloseTab,
+    CloseAll(u64),
+}
+
 pub struct EditorView {
     pub editor: Editor,
+    pub(crate) tabbed: bool,
+    pub(crate) quick_resize: bool,
+    pub(crate) empty_tab: bool,
+    pub(crate) generated: bool,
     toolbar_layout: ToolbarLayout,
     color_picker: Option<toolbar::OpenColorPicker>,
     font_picker: Option<toolbar::OpenFontPicker>,
@@ -197,9 +210,9 @@ pub struct EditorView {
     layer_placement: Option<Placement>,
     pub(crate) stale: Vec<Arc<RenderImage>>,
     pub(crate) popup: Option<Popup>,
-    pointer_down: bool,
+    pub(crate) pointer_down: bool,
     /// The pointer over the canvas, in image pixels, for the hover outline; `None` once it leaves or while dragging.
-    hover_point: Option<sharex_annotate::Point>,
+    pub(crate) hover_point: Option<sharex_annotate::Point>,
     panning: Option<(Point<Pixels>, Point<f32>)>,
     pub(crate) toolbars_hidden: bool,
     pub(crate) notification: Option<Notification>,
@@ -238,6 +251,10 @@ pub struct EditorView {
     window_state: WindowStateTracking,
     /// The bottom toolbar's bounds in the view, measured each frame, for `TryAutoSize`.
     bottom_toolbar_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    board_chip: Option<(uuid::Uuid, sharex_annotate::BoardPlacement)>,
+    board_ghost: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
+    picture_crop: Option<board::PictureCrop>,
+    last_board_nudge: Option<std::time::Instant>,
 }
 
 /// The frames `QueueAutoSize` tries on before it sizes the window anyway: the reference retries 10 times while the
@@ -284,6 +301,7 @@ pub(crate) enum Modal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InsertPlacement {
     Center,
+    CanvasExpandLeft,
     CanvasExpandDown,
     CanvasExpandRight,
 }
@@ -294,13 +312,28 @@ pub(crate) struct Placement {
     pub(crate) host: Bounds<Pixels>,
     pub(crate) origin: Point<Pixels>,
     zoom: f32,
+    scale: f32,
 }
 
 impl Placement {
     pub(crate) fn to_image(&self, p: Point<Pixels>) -> sharex_annotate::Point {
+        // Undo GPUI's device-to-logical conversion before subtracting the
+        // origin. At fractional DPI a whole device pixel can round to just
+        // below the integer, changing the rasterized edge of an annotation.
+        // Keep genuinely fractional positions used by zoom and gestures.
+        let device = |p: Pixels| {
+            let value = f32::from(p) * self.scale;
+            let nearest = value.round();
+            if (value - nearest).abs() <= value.abs().max(1.0) * f32::EPSILON {
+                nearest
+            } else {
+                value
+            }
+        };
+        let zoom = self.zoom * self.scale;
         sharex_annotate::Point::new(
-            f32::from(p.x - self.origin.x) / self.zoom,
-            f32::from(p.y - self.origin.y) / self.zoom,
+            (device(p.x) - device(self.origin.x)) / zoom,
+            (device(p.y) - device(self.origin.y)) / zoom,
         )
     }
 
@@ -329,6 +362,10 @@ impl EditorView {
         Self {
             toolbar_layout,
             editor,
+            tabbed: false,
+            quick_resize: false,
+            empty_tab: false,
+            generated: false,
             config,
             file_path: None,
             task: None,
@@ -374,6 +411,10 @@ impl EditorView {
             scroll_press_id: 0,
             window_state: WindowStateTracking { auto_size_pending, tool, ..Default::default() },
             bottom_toolbar_bounds: Default::default(),
+            board_chip: None,
+            board_ghost: None,
+            picture_crop: None,
+            last_board_nudge: None,
         }
     }
 
@@ -455,7 +496,14 @@ impl EditorView {
         };
         let x = place(cw, hw, &mut self.scroll.x);
         let y = place(ch, hh, &mut self.scroll.y);
-        let placement = Placement { host, origin: point(host.origin.x + px(x + self.room.0 + image_origin.0), host.origin.y + px(y + self.room.1 + image_origin.1)), zoom };
+        // The tab strip itself can end halfway through a physical pixel.
+        // Round the final image origin, including the host and frame offsets,
+        // so mouse input and sampled image pixels start on the same grid.
+        let origin = point(
+            px(snap(f32::from(host.origin.x) + x + self.room.0 + image_origin.0)),
+            px(snap(f32::from(host.origin.y) + y + self.room.1 + image_origin.1)),
+        );
+        let placement = Placement { host, origin, zoom, scale };
         self.placement = placement;
         placement
     }
@@ -483,12 +531,13 @@ impl EditorView {
     /// whose width moves with their open and close transitions.
     fn canvas_host(&self, window: &Window) -> Bounds<Pixels> {
         let viewport = window.viewport_size();
+        let header = self.header_height();
         // The Background panel takes the left side, the effect panel the right.
         let left = crate::background_panel::PANEL_WIDTH * self.anim.background.value(crate::transition::SIDEBAR_MOVE);
         let right = crate::effects_panel::SIDEBAR_WIDTH * self.anim.effect_panel.value(crate::transition::SIDEBAR_MOVE);
         Bounds::new(
-            point(px(CANVAS_MARGIN + left), px(CANVAS_MARGIN)),
-            size(viewport.width - px(2.0 * CANVAS_MARGIN + left + right), viewport.height - px(2.0 * CANVAS_MARGIN)),
+            point(px(CANVAS_MARGIN + left), px(CANVAS_MARGIN + header)),
+            size(viewport.width - px(2.0 * CANVAS_MARGIN + left + right), viewport.height - px(2.0 * CANVAS_MARGIN + header)),
         )
     }
 
@@ -545,6 +594,7 @@ impl EditorView {
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Left && self.picture_crop_press(e.position, e.click_count, window, cx) { return; }
         window.focus(&self.focus, cx);
         // A popup that lets the press through (a context menu's) is already closed; the others' layers take it.
         if self.popup.is_some() {
@@ -556,6 +606,10 @@ impl EditorView {
         }
         // While an effect is previewed the canvas only pans: an edit would put the preview into the undo history.
         if self.effect_panel_open() && e.button != MouseButton::Middle {
+            return;
+        }
+        if self.tabbed && e.button == MouseButton::Left && self.canvas_resize.is_none()
+            && self.start_quick_resize(e, window, cx) {
             return;
         }
         // The canvas size tool takes the presses; the middle button still pans.
@@ -620,6 +674,7 @@ impl EditorView {
                             return;
                         }
                         Some(DoubleClick::ReplaceImage(id)) => {
+                            if self.begin_picture_crop(id,window,cx) { return; }
                             self.editor.cancel_interaction();
                             let changes = self.editor.select(Some(id));
                             self.apply(changes, window, cx);
@@ -633,7 +688,7 @@ impl EditorView {
                 if self.editor.tool == EditorTool::Crop && e.click_count == 2 {
                     if let Some(r) = self.editor.pending_crop {
                         if r.contains(p) {
-                            let changes = self.editor.confirm_crop();
+                            let changes = self.confirm_page_crop();
                             self.apply(changes, window, cx);
                             return;
                         }
@@ -648,14 +703,25 @@ impl EditorView {
                     return;
                 }
                 // Presses outside the image only deselect: the annotation canvas covers the image (`AnnotationCanvas`).
-                if self.handle_at(e.position).is_none() && !self.editor.document.image_rect().contains(p) {
+                let board_select = self.editor.document.board.is_some() && self.editor.tool == EditorTool::Select;
+                if !board_select && self.handle_at(e.position).is_none() && !self.editor.document.image_rect().contains(p) {
                     let changes = self.editor.select(None);
                     self.apply(changes, window, cx);
                     return;
                 }
+                if self.editor.tool == EditorTool::Spotlight && self.editor.document.board.is_some() {
+                    self.bake_board(window, cx);
+                }
+                self.board_chip = None;
                 self.pointer_down = true;
                 let pl = self.placement;
-                if annotation_canvas::press(&mut self.editor, e.position, p, modifiers(&e.modifiers), |ip| pl.to_window(ip)) == Some(PressResult::None) {
+                let mods = modifiers(&e.modifiers);
+                let result = if board_select && mods.shift && self.editor.hit_test(p, None).is_some() {
+                    Some(self.editor.press(p, mods))
+                } else {
+                    annotation_canvas::press(&mut self.editor, e.position, p, mods, |ip| pl.to_window(ip))
+                };
+                if result == Some(PressResult::None) {
                     self.apply(Changes::SELECTION, window, cx);
                 }
                 self.layer_dirty = true;
@@ -666,6 +732,7 @@ impl EditorView {
     }
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picture_crop_drag(e.position,cx) { return; }
         if self.top_toolbar.mouse_move(e.position) {
             cx.notify();
             return;
@@ -683,8 +750,17 @@ impl EditorView {
             return;
         }
         if self.pointer_down && e.pressed_button == Some(MouseButton::Left) {
+            if self.tabbed {
+                let area = self.placement.host;
+                let delta = |v: Pixels, length: Pixels| {
+                    let v = f32::from(v);
+                    ((v - (f32::from(length) - 18.0)).max(0.0) + (v - 18.0).min(0.0)).clamp(-24.0, 24.0)
+                };
+                self.scroll.x += delta(e.position.x - area.origin.x, area.size.width);
+                self.scroll.y += delta(e.position.y - area.origin.y, area.size.height);
+            }
             let p = self.placement.to_image(e.position);
-            let changes = self.editor.drag(p, modifiers(&e.modifiers));
+            let changes = self.editor.drag_with_board(p, modifiers(&e.modifiers), self.placement.zoom, self.board_gap());
             self.apply(changes, window, cx);
             return;
         }
@@ -693,12 +769,18 @@ impl EditorView {
         if hover != self.hover_point {
             let before = self.hovered_outline_id();
             let handle_before = self.over_handle();
+            let expand_before = self.quick_expand_cursor();
             let handles = self.editor.crop_handles();
             let crop_before = crop_handle_at(&handles, e.position, self.placement);
             let crop_was = self.hover_point.and_then(|ip| crop_handle_at(&handles, self.placement.to_window(ip), self.placement));
             self.hover_point = hover;
-            // The cursor changes over the crop and selection handles.
-            if self.hovered_outline_id() != before || crop_before != crop_was || self.over_handle() != handle_before {
+            // The cursor changes over the crop, picture crop, quick expand, and selection handles.
+            if self.picture_crop.is_some()
+                || self.hovered_outline_id() != before
+                || crop_before != crop_was
+                || self.over_handle() != handle_before
+                || self.quick_expand_cursor() != expand_before
+            {
                 cx.notify();
             }
         }
@@ -706,7 +788,7 @@ impl EditorView {
 
     /// The index of the annotation with the hover outline (none while the pointer is down or the canvas is resized).
     fn hovered_outline_id(&self) -> Option<usize> {
-        if self.pointer_down || self.canvas_resize.is_some() {
+        if self.pointer_down || self.canvas_resize.is_some() || self.picture_crop.is_some() {
             return None;
         }
         annotation_canvas::hovered_index(&self.editor, self.hover_point?)
@@ -718,6 +800,10 @@ impl EditorView {
     }
 
     fn on_mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Left && let Some(crop) = &mut self.picture_crop {
+            crop.drag = None;
+            return;
+        }
         if self.top_toolbar.is_dragging() {
             if self.top_toolbar.mouse_up() {
                 self.save_top_toolbar_offset();
@@ -730,6 +816,7 @@ impl EditorView {
             return;
         }
         if e.button != MouseButton::Middle && self.canvas_size_mouse_up(cx) {
+            if self.quick_resize { self.confirm_canvas_size(window, cx); }
             return;
         }
         if e.button == MouseButton::Middle {
@@ -740,7 +827,12 @@ impl EditorView {
             self.pointer_down = false;
             let p = self.placement.to_image(e.position);
             let tool = self.editor.tool;
-            let changes = self.editor.release(p, modifiers(&e.modifiers));
+            let drawing = self.editor.drawing_id().is_some();
+            let needs_composed_pixels = matches!(tool, EditorTool::CutOut | EditorTool::Clone | EditorTool::SmartEraser)
+                || (tool == EditorTool::Crop && self.editor.options.quick_crop);
+            let source = if needs_composed_pixels { self.renderer.board_bitmap(&self.editor.document) } else { None };
+            let changes = self.editor.release_from(p, modifiers(&e.modifiers), source.as_ref());
+            if drawing && changes.content && self.editor.editing_text().is_none() { self.board_finish_tool(); }
             self.apply(changes | Changes::SELECTION, window, cx);
             if changes.image {
                 match tool {
@@ -883,6 +975,16 @@ impl EditorView {
     }
 
     fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picture_crop_key(e.keystroke.key.as_str(),window,cx) { cx.stop_propagation(); return; }
+        if self.tabbed && self.modal.is_none() && self.focus.is_focused(window) && self.editor.editing_text().is_none()
+            && !e.keystroke.modifiers.alt && !e.keystroke.modifiers.platform {
+            let m = &e.keystroke.modifiers;
+            match e.keystroke.key.as_str() {
+                "tab" => { crate::tabs::cycle(m.shift, window, cx); cx.stop_propagation(); return; }
+                "w" | "f4" if m.control => { self.request_close(window, cx); cx.stop_propagation(); return; }
+                _ => {}
+            }
+        }
         // The exit confirmation takes the keys while it is open: Y and N answer it (`ConfirmationDialogView.OnTopLevelKeyDown`),
         // with Shift or no modifier, and Escape keeps editing. It answers once: the answer closes it, and a held key's
         // repeats answer nothing. Other keys don't reach the editor behind it.
@@ -966,9 +1068,20 @@ impl EditorView {
         let changes = match (ctrl, shift, key) {
             (true, false, "z") => self.editor.undo(),
             (true, false, "y") | (true, true, "z") => self.editor.redo(),
-            (false, false, "delete") => self.editor.delete_selected(),
-            (false, true, "delete") => self.editor.clear_annotations(),
+            (false, false, "delete") => {
+                self.board_chip = None;
+                self.editor.delete_selected()
+            }
+            (false, true, "delete") => {
+                self.board_chip = None;
+                self.editor.clear_annotations()
+            }
             (true, false, "d") => self.editor.duplicate_selected(),
+            (true, false, "g") => {
+                self.board_chip = None;
+                self.editor.toggle_board_group()
+            }
+            (true, false, "a") => self.editor.board_select_all(),
             (false, false, "home") => self.editor.reorder_selected(true, true),
             (false, false, "end") => self.editor.reorder_selected(false, true),
             (false, false, "pageup") => self.editor.reorder_selected(true, false),
@@ -1044,7 +1157,7 @@ impl EditorView {
                 Changes::NONE
             }
             (false, false, "enter") => {
-                let changes = self.editor.confirm_crop();
+                let changes = self.confirm_page_crop();
                 if changes.image {
                     self.apply(changes, window, cx);
                     self.notify_size(sharex_icons::image_editor::CROP, tr(s::MainViewModel_ImageCropped), cx);
@@ -1075,6 +1188,14 @@ impl EditorView {
                     "left" => (-step, 0.0),
                     _ => (step, 0.0),
                 };
+                if self.editor.document.board.is_some() {
+                    let now = std::time::Instant::now();
+                    if self.last_board_nudge.is_some_and(|last| now.duration_since(last).as_secs_f32() > 1.5) {
+                        self.editor.end_coalesce();
+                    }
+                    self.last_board_nudge = Some(now);
+                    self.board_chip = None;
+                }
                 let changes = self.editor.nudge_selected(dx, dy);
                 self.apply(changes, window, cx);
                 self.auto_expand_selected(window, cx);
@@ -1095,7 +1216,22 @@ impl EditorView {
     /// `Copy`: the image to the clipboard, by the host's copy when it gives one (`HasHostCopyHandler`, as the rest of
     /// ShareX copies images), then the notification and, with Auto close editor on task, the editor closes.
     pub fn copy_to_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rect) = self.editor.pending_crop {
+            let flat = self.flattened();
+            let x = (rect.left.round() as u32).min(flat.width());
+            let y = (rect.top.round() as u32).min(flat.height());
+            let w = (rect.right.round() as u32).min(flat.width()).saturating_sub(x);
+            let h = (rect.bottom.round() as u32).min(flat.height()).saturating_sub(y);
+            if w > 0 && h > 0 {
+                self.copy_bitmap(image::imageops::crop_imm(&flat, x, y, w, h).to_image(), window, cx);
+            }
+            return;
+        }
         let image = self.exported();
+        self.copy_bitmap(image, window, cx);
+    }
+
+    fn copy_bitmap(&mut self, image: image::RgbaImage, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(copy) = self.config.services.copy.clone() {
             copy(image, cx);
         } else if let Err(e) = arboard::Clipboard::new().and_then(|mut c| {
@@ -1213,7 +1349,9 @@ impl EditorView {
     /// Inserts an image from outside (file, clipboard, drop), asking where to put it when
     /// `ShowInsertImageDialog` is on (`InsertExternalImageAsync`).
     pub fn insert_external_image(&mut self, image: image::RgbaImage, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.options.show_insert_image_dialog && self.config.show_file_menu {
+        if self.paste_into_board() && !self.empty_tab {
+            self.insert_board_image(image, path, window, cx);
+        } else if self.editor.options.show_insert_image_dialog && self.config.show_file_menu {
             self.modal = Some(Modal::InsertImage { image, path });
             cx.notify();
         } else {
@@ -1233,15 +1371,25 @@ impl EditorView {
                 let c = sharex_annotate::Point::new(c.x.clamp(0.0, cw as f32), c.y.clamp(0.0, ch as f32));
                 sharex_annotate::Point::new(c.x - w as f32 / 2.0, c.y - h as f32 / 2.0)
             }
-            InsertPlacement::CanvasExpandDown => {
-                let changes = self.editor.resize_canvas(0, 0, (w - cw).max(0), h, Rgba8::TRANSPARENT);
+            side => {
+                // One undo snapshot for the expansion and paste. The new pixels belong to
+                // the base bitmap, below existing annotations and highlights.
+                let gap = self.editor.options.other.get("CanvasExpandGap").and_then(|v|v.as_i64()).unwrap_or(20).clamp(0, 1000);
+                let (left, right, bottom, x, y) = match side {
+                    InsertPlacement::CanvasExpandLeft => (w + gap, 0, (h - ch).max(0), 0, 0),
+                    InsertPlacement::CanvasExpandRight => (0, w + gap, (h - ch).max(0), cw + gap, 0),
+                    _ => (0, (w - cw).max(0), h + gap, 0, ch + gap),
+                };
+                if (cw + left + right) * (ch + bottom) > 100_000_000 {
+                    self.notify(None, crate::tabs::trx("Canvas is too large"), cx);
+                    return;
+                }
+                let changes = self.editor.resize_canvas(left, 0, right, bottom, self.editor.options.canvas_fill_color);
+                image::imageops::replace(Arc::make_mut(&mut self.editor.document.image), &image, x, y);
                 self.apply(changes, window, cx);
-                sharex_annotate::Point::new(0.0, ch as f32)
-            }
-            InsertPlacement::CanvasExpandRight => {
-                let changes = self.editor.resize_canvas(0, 0, w, (h - ch).max(0), Rgba8::TRANSPARENT);
-                self.apply(changes, window, cx);
-                sharex_annotate::Point::new(cw as f32, 0.0)
+                self.zoom_to_fit(window, cx);
+                self.notify(Some(sharex_icons::image_editor::IMAGE), tr(s::MainViewModel_ImageInserted), cx);
+                return;
             }
         };
         let changes = self.editor.insert_image(image, top_left, EditorTool::Image, path);
@@ -1295,21 +1443,37 @@ impl EditorView {
     }
 
     pub fn save(&mut self, save_as: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_then(save_as, false, window, cx);
+        self.save_then(save_as, AfterSave::User, window, cx);
     }
 
     /// Saves, asking where first when there is no file, and closes the editor after a successful save when `close`
     /// is set (the exit confirmation's Yes, `SaveAndCloseAfterConfirmationAsync`).
     pub(crate) fn save_then_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_then(false, true, window, cx);
+        self.save_then(false, AfterSave::CloseTab, window, cx);
     }
 
-    fn save_then(&mut self, save_as: bool, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn save_for_close_all(&mut self, ticket: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_then(false, AfterSave::CloseAll(ticket), window, cx);
+    }
+
+    fn after_save(&mut self, action: AfterSave, saved: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            AfterSave::User => self.close_after_task_action(window, cx),
+            AfterSave::CloseTab if saved && !self.is_dirty() => self.close_now(window, cx),
+            AfterSave::CloseTab => {}
+            AfterSave::CloseAll(ticket) => crate::tabs::save_finished(ticket, cx.entity_id(), saved && !self.is_dirty(), window, cx),
+        }
+    }
+
+    fn save_then(&mut self, save_as: bool, action: AfterSave, window: &mut Window, cx: &mut Context<Self>) {
         // `HasHostSaveHandler`: the host saves, to the file or, without one, a new file in its screenshots folder.
         // After a Save or Save as the user asked for (not the exit confirmation's, `close`), the editor closes with Auto
         // close editor on task, whether or not anything was saved (`CloseAfterTaskActionIfEnabled`).
         if !save_as && let Some(save) = self.config.services.save.clone() {
             if self.saving {
+                if let AfterSave::CloseAll(_) = action {
+                    self.after_save(action, false, window, cx);
+                }
                 return;
             }
             self.saving = true;
@@ -1325,11 +1489,7 @@ impl EditorView {
                         if let Some(path) = saved {
                             v.saved_to(path, edits, window, cx);
                         }
-                        match close {
-                            true if was_saved => v.close_now(window, cx),
-                            true => {}
-                            false => v.close_after_task_action(window, cx),
-                        }
+                        v.after_save(action, was_saved, window, cx);
                     })
                 });
             });
@@ -1358,11 +1518,7 @@ impl EditorView {
         match target {
             Some(path) => {
                 let saved = self.write_to(path, cx);
-                match close {
-                    true if saved => self.close_now(window, cx),
-                    true => {}
-                    false => self.close_after_task_action(window, cx),
-                }
+                self.after_save(action, saved, window, cx);
             }
             None => {
                 let dir = self.file_path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| std::env::temp_dir());
@@ -1380,15 +1536,13 @@ impl EditorView {
                         let mut saved = false;
                         if let Some(path) = chosen {
                             saved = v.write_to(path.clone(), cx);
-                            v.file_path = Some(path);
-                            window.set_window_title(&v.title());
+                            if saved {
+                                v.file_path = Some(path);
+                                window.set_window_title(&v.title());
+                            }
                             cx.notify();
                         }
-                        match close {
-                            true if saved => v.close_now(window, cx),
-                            true => {}
-                            false => v.close_after_task_action(window, cx),
-                        }
+                        v.after_save(action, saved, window, cx);
                     });
                 })
                 .detach();
@@ -1400,6 +1554,7 @@ impl EditorView {
     /// left unsaved but later edits (`vm.ImageFilePath = savedPath; vm.IsDirty = false`), and `ShowSaveNotification`
     /// says where.
     fn saved_to(&mut self, path: PathBuf, edits: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.generated = false;
         self.saved_edits = edits;
         self.saved_notification(&path, cx);
         self.file_path = Some(path);
@@ -1421,6 +1576,7 @@ impl EditorView {
         let result = sharex_imaging::save_image(&image, &path);
         match result {
             Ok(()) => {
+                self.generated = false;
                 self.saved_edits = self.editor.edit_count();
                 self.saved_notification(&path, cx);
                 true
@@ -1434,7 +1590,7 @@ impl EditorView {
 
     /// Whether there are changes since the image was opened or saved (`IsDirty`).
     pub fn is_dirty(&self) -> bool {
-        self.editor.edit_count() != self.saved_edits
+        self.generated || self.editor.edit_count() != self.saved_edits
     }
 
     /// Closes the editor, asking first about unsaved changes when `ShowExitConfirmation` is on (`RequestClose`).
@@ -1478,7 +1634,7 @@ impl EditorView {
         if self.task.is_some() {
             self.finish_task(false, window, cx);
         } else {
-            window.remove_window();
+            self.dismiss_document(window, cx);
         }
     }
 
@@ -1500,9 +1656,17 @@ impl EditorView {
     }
 
     pub fn load(&mut self, image: image::RgbaImage, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_picture_crop(window);
+        self.board_chip = None;
+        if self.tabbed && (!self.empty_tab || self.is_dirty()) {
+            crate::tabs::load_new(image, path, self.editor.options.clone(), self.config.clone(), window, cx);
+            return;
+        }
+        self.empty_tab = false;
         let options = self.editor.options.clone();
         let tool = self.editor.tool;
         self.editor = Editor::new(image, options);
+        self.generated = false;
         self.saved_edits = self.editor.edit_count();
         if let Some(p) = &path {
             self.remember_recent(p);
@@ -1522,6 +1686,43 @@ impl EditorView {
     }
 
     // ----- rendering -----
+
+    pub(crate) fn show_expand_handles(&self) -> bool {
+        self.tabbed
+            && self.editor.document.board.is_none()
+            && self.canvas_resize.is_none()
+            && self.editor.pending_crop.is_none()
+            && !matches!(self.editor.tool, EditorTool::Crop | EditorTool::CutOut)
+            && self.editor.selected().is_none()
+            && !self.effect_panel_open()
+            && self.modal.is_none()
+            && self.editor.options.other.get("ShowCanvasExpandHandles").and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+
+    fn header_height(&self) -> f32 {
+        if self.tabbed { crate::tabs::HEIGHT } else { 0.0 }
+    }
+
+    fn dismiss_document(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabbed {
+            crate::tabs::dismiss(cx.entity_id(), window, cx);
+        } else {
+            window.remove_window();
+        }
+    }
+
+    pub(crate) fn suspend(&mut self, window: &mut Window) {
+        self.cancel_picture_crop(window);
+        self.stale.extend(self.board_ghost.take().map(|(image, _)| image));
+        // The cached premultiplied source and effect copies can be regenerated from the document.
+        self.renderer = Renderer::new();
+        self.effect_textures.suspend(&mut self.stale);
+        self.stale.extend(self.tiles.drain(..).map(|t| t.image));
+        self.tiles_key = Default::default();
+        self.layers.clear(&mut self.stale);
+        self.layer_dirty = true;
+        surface::drop_images(window, self.stale.drain(..));
+    }
 
     fn ensure_tiles(&mut self) {
         let key = sharex_render::ImageKey::of(&self.editor.document.image);
@@ -1553,6 +1754,7 @@ impl EditorView {
             return;
         }
         self.layer_dirty = false;
+        self.refresh_board_ghost(pl, window.scale_factor());
         if self.editor.document.annotations.is_empty() {
             self.layers.clear(&mut self.stale);
             return;
@@ -1591,7 +1793,11 @@ impl EditorView {
             CursorStyle::Arrow
         } else if self.panning.is_some() || annotation_canvas::dragging_shape(&self.editor) {
             CursorStyle::ClosedHand
+        } else if let Some(c) = self.picture_crop_cursor() {
+            c
         } else if let Some(c) = self.canvas_size_cursor() {
+            c
+        } else if let Some(c) = self.quick_expand_cursor() {
             c
         } else if let Some(h) = over_crop_handle {
             crop_cursor(h)
@@ -1599,16 +1805,35 @@ impl EditorView {
             annotation_canvas::canvas_cursor(&self.editor, self.over_handle(), self.hovered_outline_id().is_some())
         };
         CanvasFrame {
+            expand_handles: self.show_expand_handles(),
             canvas_resize: self.canvas_size_paint(&p),
             background: self.background.layers.as_ref().map(|l| l.frame.clone()),
             palette: p,
             image_size: (self.editor.document.width() as f32, self.editor.document.height() as f32),
             tiles: self.tiles.iter().map(|t| (t.x, t.y, t.width, t.height, t.image.clone())).collect(),
             layers: self.layers.frame(),
+            picture_crop: self.picture_crop_paint(),
+            board_guides: self.editor.board_guides(),
+            board_outlines: if self.editor.document.board.is_some() && self.picture_crop.is_none() {
+                let ids = self.editor.board_selected_ids();
+                if ids.len() >= 2 {
+                    ids.iter()
+                        .filter_map(|&id| self.editor.document.find(id))
+                        .map(|a| self.editor.bounds_of(a))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            },
+            board_marquee: self.editor.board_marquee(),
+            board_ghost: self.board_ghost.clone(),
+            board_handles: self.editor.document.board.is_some(),
             crop: self.editor.crop_rect(),
             crop_handles: self.editor.crop_handles(),
             region: self.editor.region_rect(),
-            handles: self.editor.handles().into_iter().map(|(_, p)| p).collect(),
+            handles: if self.picture_crop.is_none() { self.editor.handles() } else { Vec::new() },
             hover: self.hover_outline(),
             cursor,
             content: self.content_size(),
@@ -1621,17 +1846,24 @@ impl EditorView {
 
 /// What the canvas paints, captured from the view so painting does not borrow it.
 struct CanvasFrame {
+    expand_handles: bool,
     palette: sharex_theme::Palette,
     image_size: (f32, f32),
     tiles: Vec<(u32, u32, u32, u32, Arc<RenderImage>)>,
     layers: LayersFrame,
+    picture_crop: Option<board::PictureCropPaint>,
+    board_guides: sharex_annotate::BoardGuides,
+    board_outlines: Vec<sharex_annotate::Rect>,
+    board_marquee: Option<sharex_annotate::Rect>,
+    board_ghost: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
+    board_handles: bool,
     crop: Option<sharex_annotate::Rect>,
     crop_handles: Vec<(CropHandle, sharex_annotate::Point)>,
     canvas_resize: Option<crate::canvas_size::CanvasResizePaint>,
     /// The Background panel's frame.
     background: Option<crate::background_panel::FramePaint>,
     region: Option<(EditorTool, sharex_annotate::Rect)>,
-    handles: Vec<sharex_annotate::Point>,
+    handles: Vec<(Handle, sharex_annotate::Point)>,
     hover: Option<HoverOutline>,
     cursor: CursorStyle,
     content: (f32, f32),
@@ -1711,11 +1943,69 @@ impl CanvasFrame {
         if let Some((f, _)) = &frame {
             window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| f.paint_over(pl.origin, pl.zoom, window));
         }
+        if let Some((image, bounds)) = &self.board_ghost {
+            window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |w| {
+                let _ = w.paint_image(*bounds, *bounds, Corners::default(), image.clone(), 0, false);
+            });
+        }
 
+        if self.expand_handles {
+            let rect = sharex_annotate::Rect::from_xywh(0., 0., iw, ih);
+            for edge in sharex_annotate::canvas_resize::Edges::HANDLES {
+                let at = pl.to_window(edge.handle_position(rect));
+                if pl.host.contains(&at) {
+                    let b = Bounds::new(point(at.x - px(5.5), at.y - px(5.5)), size(px(11.0), px(11.0)));
+                    window.paint_quad(gpui::quad(
+                        b,
+                        Corners::all(px(2.0)),
+                        hsla(Rgba8::rgb(0x00BFFF)),
+                        Edges::all(px(1.5)),
+                        hsla(Rgba8::WHITE),
+                        BorderStyle::Solid,
+                    ));
+                }
+            }
+        }
         self.paint_scroll_bars(pl, window);
 
         if let Some(r) = self.crop {
             paint_crop(r, &self.crop_handles, (iw, ih), pl, window);
+        }
+        if let Some(crop)=&self.picture_crop {
+            window.with_content_mask(Some(gpui::ContentMask {bounds:pl.host}),|w|crop.paint(pl,w));
+        }
+        board::paint_board_guides(&self.board_guides, pl, window);
+        if !self.board_outlines.is_empty() || self.board_marquee.is_some() {
+            window.with_content_mask(Some(gpui::ContentMask { bounds: pl.host }), |w| {
+                let border = hsla(board::BOARD_SELECTION_COLOR);
+                for r in &self.board_outlines {
+                    let b = Bounds::from_corners(pl.to_window(r.top_left()), pl.to_window(r.bottom_right()));
+                    let expanded = Bounds::new(
+                        point(b.origin.x - px(1.5), b.origin.y - px(1.5)),
+                        size(b.size.width + px(3.0), b.size.height + px(3.0)),
+                    );
+                    w.paint_quad(gpui::quad(
+                        expanded,
+                        Corners::default(),
+                        gpui::transparent_black(),
+                        Edges::all(px(1.5)),
+                        border,
+                        BorderStyle::Solid,
+                    ));
+                }
+                if let Some(r) = self.board_marquee {
+                    let bounds = Bounds::from_corners(pl.to_window(r.top_left()), pl.to_window(r.bottom_right()));
+                    let fill_color = hsla(Rgba8 { a: 24, ..board::BOARD_SELECTION_COLOR });
+                    w.paint_quad(gpui::quad(
+                        bounds,
+                        Corners::default(),
+                        fill_color,
+                        Edges::all(px(1.0)),
+                        border,
+                        BorderStyle::Dashed,
+                    ));
+                }
+            });
         }
 
         if let Some(c) = &self.canvas_resize {
@@ -1731,8 +2021,18 @@ impl CanvasFrame {
             h.paint(window);
         }
 
-        for ip in &self.handles {
-            annotation_canvas::paint_handle(pl.to_window(*ip), window);
+        for &(handle, ip) in &self.handles {
+            let center = pl.to_window(ip);
+            if self.board_handles && handle.is_resize() {
+                let sz = annotation_canvas::HANDLE_SIZE;
+                let bounds = Bounds::new(point(center.x - px(sz / 2.0), center.y - px(sz / 2.0)), size(px(sz), px(sz)));
+                let radius = Corners::all(px(sz / 2.0));
+                let shadow = sharex_ui::shadow::from_avalonia(window.scale_factor(), 0.0, 0.0, 8.0, 0.0, Rgba8::argb(0x64000000));
+                window.paint_drop_shadows(bounds, radius, &[shadow]);
+                window.paint_quad(gpui::quad(bounds, radius, hsla(board::BOARD_HANDLE_COLOR), Edges::all(px(2.5)), hsla(Rgba8::WHITE), BorderStyle::Solid));
+            } else {
+                annotation_canvas::paint_handle(center, window);
+            }
         }
 
         window.set_cursor_style(self.cursor, hitbox);
@@ -2056,6 +2356,15 @@ impl ToolbarHost for EditorView {
                 v.update(cx, |v, cx| v.new_from_screenshot(false, w, cx))
             }));
         }
+        if self.tabbed {
+            let board_view = view.clone();
+            let checked = self.paste_into_board();
+            let label = format!("{} {}", if checked { "✓" } else { " " }, board::board_label("Editable picture board"));
+            entries.push(MenuEntry::item(None,label,None,move |_,cx|board_view.update(cx,|v,cx| {
+                v.editor.options.other.insert("PasteIntoBoard".into(),(!checked).into());
+                cx.notify();
+            })));
+        }
         entries.extend([
             MenuEntry::Separator,
             MenuEntry::item(Some(sharex_icons::app::SAVE), tr(s::AnnotationToolbar_Save), Some(&sharex_ui::keys::shortcut_text("Ctrl+S")), move |w, cx| {
@@ -2094,9 +2403,14 @@ impl Render for EditorView {
         self.sync_dpi_scale(window);
         self.apply_pending_zoom_to_fit(window);
         let pl = self.layout(window);
-        self.ensure_tiles();
-        self.follow_canvas(pl);
-        self.ensure_layer(pl, window);
+        // The hidden Windows swap chain does not present. Uploading a new image for
+        // every tab switch there builds up queued textures until it is shown again.
+        // Leave layout, focus and shortcuts alive while deferring pixel work.
+        if !self.tabbed || window.is_visible() {
+            self.ensure_tiles();
+            self.follow_canvas(pl);
+            self.ensure_layer(pl, window);
+        }
         surface::drop_images(window, self.stale.drain(..));
 
         let entity: Entity<Self> = cx.entity();
@@ -2181,6 +2495,7 @@ impl Render for EditorView {
             .bg(hsla(p.background_main))
             .child(canvas_el)
             .children(self.crop_chrome(&p, cx))
+            .children(self.board_chrome(&p,window,cx))
             .children(self.canvas_size_panel(&p, cx))
             .children(self.background_panel(&p, window, cx))
             .children(self.effect_panel(&p, window, cx))
@@ -2209,7 +2524,7 @@ impl Render for EditorView {
                     // Moved by the drag handle's offset; the toolbars' bounds are measured without it to keep them in view.
                     div()
                         .absolute()
-                        .top(px(drawn.y - toolbar_slide))
+                        .top(px(self.header_height() + drawn.y - toolbar_slide))
                         .left(px(drawn.x))
                         .right(px(-1.0 - drawn.x))
                         .flex()
@@ -2244,7 +2559,7 @@ impl EditorView {
     /// Grows the canvas around the selected annotation when it crosses the image edge and auto expand is on, keeping
     /// the view in place when the canvas grows left or up (`ExpandCanvasToFit`).
     fn auto_expand_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editor.options.auto_expand_canvas {
+        if !self.editor.options.auto_expand_canvas || self.editor.document.board.is_some() {
             return;
         }
         let Some(id) = self.editor.selected().map(|a| a.id) else { return };
@@ -2314,35 +2629,26 @@ impl EditorView {
             pl.to_window(sharex_annotate::Point::new(0.0, r.top)).y - px(10.0 * z + BUTTON.1 + label_above)
         };
         let hover = hsla(p.control_background_hover);
-        out.push(
-            // `Button.crop-confirm-button`: the standard button on the popup background.
-            div()
-                .id("crop-confirm")
-                .occlude()
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(hsla(p.border))
-                .absolute()
-                .left(center.x - px(BUTTON.0 / 2.0))
-                .top(y)
-                .w(px(BUTTON.0))
-                .h(px(BUTTON.1))
-                .bg(hsla(p.background_popup))
-                .hover(move |s| s.bg(hover))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .child(tr(s::EditorView_Crop))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let changes = this.editor.confirm_crop();
-                    if changes.image {
-                        this.apply(changes, window, cx);
-                        this.notify_size(sharex_icons::image_editor::CROP, tr(s::MainViewModel_ImageCropped), cx);
+        let x = (center.x - px(BUTTON.0 * 1.5)).max(pl.host.origin.x).min((pl.host.right() - px(BUTTON.0 * 3.0)).max(pl.host.origin.x));
+        let y = y.max(pl.host.origin.y).min((pl.host.bottom() - px(BUTTON.1)).max(pl.host.origin.y));
+        for (index, (id, title)) in [("crop-confirm", tr(s::EditorView_Crop)), ("crop-copy", crate::tabs::trx("Copy")), ("crop-cancel", crate::tabs::trx("Cancel"))].into_iter().enumerate() {
+            out.push(div().id(id).occlude().rounded(px(4.0)).border_1().border_color(hsla(p.border))
+                .absolute().left(x + px(index as f32 * BUTTON.0)).top(y).w(px(BUTTON.0)).h(px(BUTTON.1))
+                .bg(hsla(p.background_popup)).hover(move |s| s.bg(hover)).flex().items_center().justify_center().cursor_pointer()
+                .child(title).on_click(cx.listener(move |this, _, window, cx| {
+                    match index {
+                        0 => {
+                            let changes = this.confirm_page_crop();
+                            if changes.image {
+                                this.apply(changes, window, cx);
+                                this.notify_size(sharex_icons::image_editor::CROP, tr(s::MainViewModel_ImageCropped), cx);
+                            }
+                        }
+                        1 => this.copy_to_clipboard(window, cx),
+                        _ => { this.editor.pending_crop = None; cx.notify(); }
                     }
-                }))
-                .into_any_element(),
-        );
+                })).into_any_element());
+        }
         out
     }
 
@@ -2356,7 +2662,7 @@ impl EditorView {
         self.hand_back_options(window, cx);
         if let Some(done) = self.task.take() {
             let image = continue_task.then(|| self.exported());
-            window.remove_window();
+            self.dismiss_document(window, cx);
             cx.defer(move |cx| done(image, cx));
         }
     }
@@ -2376,7 +2682,7 @@ impl EditorView {
             self.close_confirmed = true;
             self.hand_back_options(window, cx);
             let image = self.exported();
-            window.remove_window();
+            self.dismiss_document(window, cx);
             cx.defer(move |cx| run(image, cx));
         }
     }
@@ -2682,7 +2988,8 @@ impl crate::text_box::TextBoxHost for EditorView {
     /// and the canvas takes the keys again.
     fn text_committed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let changes = self.editor.end_live_expansion();
-        self.apply(changes, window, cx);
+        self.board_finish_tool();
+        self.apply(changes | Changes::SELECTION, window, cx);
         self.auto_expand_selected(window, cx);
         window.focus(&self.focus, cx);
     }
@@ -3197,7 +3504,7 @@ mod tests {
     }
 
     /// Zoom to Fit fits the image in device pixels: the fit ratio in window pixels times the scale, at most 400% (the
-    /// picker's Zoom to Fit) or 100% (on open), at least 25% (`EditorZoomController.ZoomToFit`).
+    /// picker's Zoom to Fit) or 100% (on open), at least 5% (`EditorZoomController.ZoomToFit`).
     #[test]
     fn the_fit_zoom_counts_device_pixels() {
         // A 1024x776 canvas less the 24px fit margin: 1000x752 window pixels.
@@ -3216,8 +3523,8 @@ mod tests {
         // At 150% a 1000 pixel image fits 1128 device pixels: 112.8% from the picker, 100% on open.
         assert!(close(fit_zoom(1024.0, 776.0, 1000.0, 1000.0, 1.5, FIT_MAX_ZOOM), 1.128));
         assert_eq!(fit_zoom(1024.0, 776.0, 1000.0, 1000.0, 1.5, 1.0), 1.0);
-        // A huge image stops at 25%.
-        assert_eq!(fit_zoom(1024.0, 776.0, 20000.0, 20000.0, 1.25, FIT_MAX_ZOOM), 0.25);
+        // A huge image stops at 5%.
+        assert_eq!(fit_zoom(1024.0, 776.0, 20000.0, 20000.0, 1.25, FIT_MAX_ZOOM), 0.05);
     }
 
     /// The canvas follows the window's scale: after a move to a 125% or 150% monitor the image is still one image pixel
@@ -3225,6 +3532,7 @@ mod tests {
     #[gpui::test]
     fn a_move_to_another_scale_keeps_one_image_pixel_per_device_pixel(cx: &mut gpui::TestAppContext) {
         let (view, cx) = editor_of(300, 200, false, cx);
+        view.update(cx, |v, _| v.tabbed = true);
         for scale in [1.25, 1.5, 1.0, 2.0] {
             cx.simulate_scale_factor_change(scale);
             draw_frame(cx);
@@ -3236,8 +3544,21 @@ mod tests {
                 assert!(close(width * scale, 300.0), "{scale}: {} device pixels", width * scale);
                 // The image's corner is on a device pixel, so it is drawn without blending.
                 let x = f32::from(pl.origin.x) * scale;
-                assert!(close(x, x.round()), "{scale}: the image starts at device x {x}");
+                let y = f32::from(pl.origin.y) * scale;
+                assert!(close(x, x.round()) && close(y, y.round()), "{scale}: device origin ({x}, {y})");
             });
+        }
+    }
+
+    #[test]
+    fn pointer_coordinates_at_100_percent_keep_whole_image_pixels_at_fractional_dpi() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let origin = point(px(317. / scale), px(284. / scale));
+            let p = Placement { host: Default::default(), origin, zoom: 1. / scale, scale };
+            let at = p.to_image(point(px(393. / scale), px(335. / scale)));
+            assert_eq!(at, sharex_annotate::Point::new(76., 51.), "{scale}");
+            let fractional = p.to_image(point(px(393.25 / scale), px(335.5 / scale)));
+            assert!(close(fractional.x, 76.25) && close(fractional.y, 51.5), "{scale}");
         }
     }
 

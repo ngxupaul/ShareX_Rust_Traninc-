@@ -56,6 +56,10 @@ pub(crate) fn show_image(image: RgbaImage, task: &TaskSettings, cx: &mut App) {
 }
 
 fn open_with(initial: InitialInput, task: &TaskSettings, cx: &mut App) {
+    // TRANINC (`c37977d82`): Analyze image posts screenshots to external AI providers, so block it while uploads are locked off.
+    if !crate::upload::is_upload_allowed(cx) {
+        return;
+    }
     // Width 1000, Height 650, MinWidth 820, MinHeight 560, CenterScreen.
     let bounds = sharex_ui::window_place::centered(None, size(px(1000.0), px(650.0)), cx);
     let title = SharedString::from(tr(t::AnalyzeImageWindow_ShareX_Analyze_image));

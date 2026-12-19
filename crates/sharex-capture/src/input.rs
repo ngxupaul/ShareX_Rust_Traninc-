@@ -110,6 +110,46 @@ pub fn send_scroll_message(handle: u64, command: ScrollCommand) -> bool {
     }
 }
 
+/// Whether the Escape key is currently physically held down (`GetAsyncKeyState(VK_ESCAPE)`).
+/// Used to stop a background scrolling capture even while another app has focus.
+pub fn is_escape_down() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        crate::sys::windows::input::is_escape_down()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Moves the system pointer to physical screen coordinates `(x, y)` (`SetCursorPos`).
+pub fn set_cursor_position(x: i32, y: i32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        crate::sys::windows::input::set_cursor_position(x, y)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
+/// Returns the scrollable child control handle under physical coordinates `(x, y)`, walking parents
+/// for `WS_VSCROLL`, or `fallback_window` when none is found (`ScrollingCaptureManager.GetControlInRegion`).
+pub fn control_in_region(x: i32, y: i32, fallback_window: u64) -> u64 {
+    #[cfg(target_os = "windows")]
+    {
+        crate::sys::windows::input::control_in_region(x, y, fallback_window)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y);
+        fallback_window
+    }
+}
+
 /// Whether this platform can send input to other windows, which Scrolling capture needs: Windows, macOS once ShareX
 /// has the Accessibility permission (`AXIsProcessTrusted`), and X11 sessions.
 pub fn supported() -> bool {

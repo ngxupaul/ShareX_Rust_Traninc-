@@ -143,13 +143,19 @@ impl Default for HotkeysConfig {
     }
 }
 
-/// `HotkeyManager.GetDefaultHotkeyList`.
+/// `HotkeyManager.GetDefaultHotkeyList` (TRANINC FastStone-style defaults, `c37977d82`).
+/// Only used when no `HotkeysConfig.json` exists or on "Reset hotkeys"; all entries stay editable.
 pub fn default_hotkeys() -> Vec<HotkeySettings> {
     let ps = InputKey::PRINT_SCREEN;
     vec![
         HotkeySettings::new(
             HotkeyType::RectangleRegion,
             InputKey::new(ps, true, false, false),
+        ),
+        // TRANINC: second RectangleRegion entry (FastStone "Window/Object" — region capture detects windows/controls on hover).
+        HotkeySettings::new(
+            HotkeyType::RectangleRegion,
+            InputKey::new(ps, false, true, false),
         ),
         HotkeySettings::new(
             HotkeyType::PrintScreen,
@@ -160,12 +166,33 @@ pub fn default_hotkeys() -> Vec<HotkeySettings> {
             InputKey::new(ps, false, false, true),
         ),
         HotkeySettings::new(
-            HotkeyType::ScreenRecorder,
-            InputKey::new(ps, false, true, false),
-        ),
-        HotkeySettings::new(
-            HotkeyType::ScreenRecorderGIF,
-            InputKey::new(ps, true, true, false),
+            HotkeyType::ScrollingCapture,
+            InputKey::new(ps, true, false, true),
         ),
     ]
+}
+
+#[cfg(test)]
+mod traninc_tests {
+    use super::*;
+
+    #[test]
+    fn default_hotkeys_match_traninc_faststone_layout() {
+        let keys = default_hotkeys();
+        let summary: Vec<_> = keys
+            .iter()
+            .map(|h| (h.task_settings.job, h.hotkey_info.hotkey))
+            .collect();
+        let ps = InputKey::PRINT_SCREEN;
+        assert_eq!(
+            summary,
+            vec![
+                (HotkeyType::RectangleRegion, InputKey::new(ps, true, false, false)),
+                (HotkeyType::RectangleRegion, InputKey::new(ps, false, true, false)),
+                (HotkeyType::PrintScreen, InputKey::new(ps, false, false, false)),
+                (HotkeyType::ActiveWindow, InputKey::new(ps, false, false, true)),
+                (HotkeyType::ScrollingCapture, InputKey::new(ps, true, false, true)),
+            ]
+        );
+    }
 }

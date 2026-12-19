@@ -15,6 +15,17 @@ mod windows;
 pub use windows::*;
 
 #[cfg(not(windows))]
+pub fn follow_capture_toolbar(_editor: isize, _toolbar: isize) {}
+
+#[cfg(not(windows))]
+pub fn start_foreground_window_tracker() {}
+
+#[cfg(not(windows))]
+pub fn restore_last_external_foreground() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 mod other;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod xdg_desktop_portal;

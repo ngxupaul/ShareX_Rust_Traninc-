@@ -463,6 +463,37 @@ impl ToolOptionVisibility {
 }
 
 impl EditorOptions {
+    /// TRANINC migrates old, outlined text once, then remembers user formatting.
+    pub fn apply_traninc_text_style(&mut self) {
+        if self.plain_editor_text() {
+            return;
+        }
+        self.text_font_family = "Arial".into();
+        self.text_font_size = 13.;
+        self.text_bold = false;
+        self.text_italic = false;
+        self.text_border_color = Rgba8::TRANSPARENT;
+        self.text_text_color = PRIMARY_COLOR;
+        self.text_thickness = 0;
+        self.text_horizontal_alignment = TextAlignment::Left;
+        self.other.insert("TextStyleVersion".into(), 1.into());
+    }
+
+    pub fn plain_editor_text(&self) -> bool {
+        self.other.get("TextStyleVersion").and_then(|v| v.as_u64()).unwrap_or(0) >= 1
+    }
+
+    pub fn visible_tool_options(&self, tool: EditorTool) -> ToolOptionVisibility {
+        let mut vis = ToolOptionVisibility::for_tool(tool);
+        if tool == EditorTool::Text && self.plain_editor_text() {
+            vis.border_color = false;
+            vis.thickness = false;
+            vis.text_alignment = false;
+            vis.shadow = false;
+        }
+        vis
+    }
+
     /// How many recent image files the list keeps: `MaxRecentImageFiles`, with a negative value as none. C#'s
     /// `AddRecentImageFile` puts the file first and then throws on a negative value (`RemoveRange` with a negative
     /// index), so its list is never trimmed again; keeping none is the safe reading of a value only a hand edit makes.
@@ -631,7 +662,11 @@ impl EditorOptions {
                 font_size: self.text_font_size,
                 bold: self.text_bold,
                 italic: self.text_italic,
-                alignment: self.text_horizontal_alignment,
+                alignment: if tool == EditorTool::Text && self.plain_editor_text() {
+                    TextAlignment::Left
+                } else {
+                    self.text_horizontal_alignment
+                },
             },
         }
     }

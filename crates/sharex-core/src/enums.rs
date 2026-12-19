@@ -163,6 +163,11 @@ named_enum! {
 }
 
 named_enum! {
+    // Declaration order is also the numeric format used by older C# settings.
+    pub enum CaptureOutputPreset { None, Editor, Clipboard, File, FileWithDialog, Printer, PinToScreen }
+}
+
+named_enum! {
     pub enum FileExistAction { Ask, Overwrite, UniqueName, Cancel }
 }
 

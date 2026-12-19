@@ -12,6 +12,7 @@ pub mod hdr;
 pub mod input;
 pub mod profile;
 pub mod scrolling;
+pub mod scrolling_stitcher;
 pub mod transparent;
 mod sys;
 

@@ -9,7 +9,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use sharex_annotate::{
-    ArrowStyle, BorderStyle, Changes, CursorType, Editor, EditorTool, Kind, Rgba8, StepType, TextAlignment, ToolOptionVisibility,
+    ArrowStyle, BorderStyle, Changes, CursorType, Editor, EditorTool, Kind, Rgba8, StepType, TextAlignment,
 };
 use sharex_l10n::{image_editor as s, tr};
 use sharex_ui::color_picker::{ColorPicker, ColorPickerEvent};
@@ -531,7 +531,7 @@ pub fn options_toolbar<H: ToolbarHost>(host: &H, window: &mut Window, cx: &mut C
     let p = theme.palette.clone();
     let editor = host.editor();
     let tool = effective_tool(editor);
-    let vis = ToolOptionVisibility::for_tool(tool);
+    let vis = editor.options.visible_tool_options(tool);
     if !vis.any() {
         return None;
     }

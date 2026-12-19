@@ -103,6 +103,7 @@ impl Editor {
             return Changes::NONE;
         }
         let before = self.snapshot();
+        self.remove_board_cards();
         self.document.image = Arc::new(image);
         for a in &mut self.document.annotations {
             transform.apply(a);

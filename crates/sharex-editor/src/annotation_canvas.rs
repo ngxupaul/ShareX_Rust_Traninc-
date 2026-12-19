@@ -190,6 +190,8 @@ pub fn canvas_cursor(editor: &Editor, over_handle: bool, over_shape: bool) -> Cu
         CursorStyle::OpenHand
     } else if over_shape {
         CursorStyle::Arrow
+    } else if editor.tool == EditorTool::Text && editor.options.plain_editor_text() {
+        CursorStyle::IBeam
     } else {
         tool_cursor(editor.tool)
     }

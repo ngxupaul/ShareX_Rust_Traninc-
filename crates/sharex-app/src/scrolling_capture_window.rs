@@ -20,7 +20,10 @@ use gpui::{
     Subscription, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use image::RgbaImage;
-use sharex_capture::scrolling::{self, ScreenTarget, ScrollingOptions, ScrollingStatus};
+use sharex_capture::scrolling::{
+    self, EscapeWatcher, ScreenTarget, ScrollingEndReason, ScrollingOptions, ScrollingOutcome,
+    ScrollingStatus,
+};
 use sharex_core::settings::task::{ScrollMethod, ScrollingCaptureOptions};
 use sharex_core::settings::TaskSettings;
 use sharex_icons::app as i;
@@ -49,17 +52,272 @@ const MEDIUM_SEA_GREEN: Rgba8 = Rgba8::rgb(0x3CB371);
 
 #[derive(Default)]
 struct ScrollingCaptureGlobal {
+    restore_editor: bool,
     window: Option<WindowHandle<ScrollingCaptureWindow>>,
+    /// Active stop handle for TRANINC's window-less scrolling capture (`HideWindow = true`).
+    hidden_stop: Option<Arc<AtomicBool>>,
 }
 
 impl Global for ScrollingCaptureGlobal {}
 
+fn hide_window_enabled(options: &ScrollingCaptureOptions) -> bool {
+    options
+        .other
+        .get("HideWindow")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+fn set_hide_window(options: &mut ScrollingCaptureOptions, value: bool) {
+    options
+        .other
+        .insert("HideWindow".into(), serde_json::Value::Bool(value));
+}
+
+fn live_picker_hint(vi: bool) -> &'static str {
+    if vi {
+        "Bấm vào cửa sổ cần chụp cuộn, hoặc kéo khung\nchỉ quanh phần cuộn (khung chat, bảng)\nEsc hoặc bấm chuột phải để hủy"
+    } else {
+        "Click the window to scroll, or drag a box\naround just the part that scrolls (chat, table)\nEsc or right-click to cancel"
+    }
+}
+
+fn region_fallback_hint(vi: bool) -> &'static str {
+    if vi {
+        "Bấm vào cửa sổ cần chụp cuộn, hoặc kéo khung$nchỉ quanh phần cuộn (khung chat, bảng)"
+    } else {
+        "Click the window to scroll, or drag a box$naround just the part that scrolls (chat, table)"
+    }
+}
+
+fn pick_with_region_overlay(
+    active_monitor_mode: bool,
+    editor_options: sharex_annotate::EditorOptions,
+    cx: &mut App,
+    on_picked: impl FnOnce(Option<(sharex_capture::PixelRect, sharex_capture::WindowInfo)>, &mut App) + 'static,
+) {
+    let screenshot = match sharex_capture::capture_all() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("scrolling region capture failed: {e:#}");
+            on_picked(None, cx);
+            return;
+        }
+    };
+    let mut rc = sharex_core::settings::task::RegionCaptureOptions::default();
+    rc.active_monitor_mode = active_monitor_mode;
+    let mut rc_options = crate::jobs::region_options(&rc);
+    rc_options.allow_multiple_regions = false;
+    rc_options.show_info = true;
+    rc_options.use_custom_info_text = true;
+    let vi = sharex_l10n::language().starts_with("vi");
+    rc_options.custom_info_text = region_fallback_hint(vi).into();
+    let screenshot = if active_monitor_mode {
+        let pointer = sharex_capture::cursor_position().unwrap_or(screenshot.origin);
+        let monitor = screenshot
+            .monitors
+            .iter()
+            .position(|m| m.bounds.contains(pointer.0, pointer.1))
+            .unwrap_or(0);
+        screenshot.restrict_to(monitor).unwrap_or(screenshot)
+    } else {
+        screenshot
+    };
+    let on_picked = std::rc::Rc::new(std::cell::RefCell::new(Some(on_picked)));
+    let on_err = on_picked.clone();
+    let started = sharex_region::start(screenshot, rc_options, editor_options, cx, move |result, _, cx| {
+        let selection = match result {
+            sharex_region::RegionResult::Captured { rect, window: Some(w), .. }
+                if rect.width > 0 && rect.height > 0 =>
+            {
+                Some((rect, w))
+            }
+            _ => None,
+        };
+        if let Some(cb) = on_picked.borrow_mut().take() {
+            cb(selection, cx);
+        }
+    });
+    if let Err(e) = started {
+        log::error!("scrolling region overlay failed: {e:#}");
+        if let Some(cb) = on_err.borrow_mut().take() {
+            cb(None, cx);
+        }
+    }
+}
+
+/// Picks a window/control/dragged box live (without hiding other windows or stealing focus),
+/// falling back to the fullscreen Region Capture overlay if low-level hooks cannot be installed.
+fn pick_window_or_region(
+    active_monitor_mode: bool,
+    editor_options: sharex_annotate::EditorOptions,
+    settle_delay: Duration,
+    cx: &mut App,
+    on_picked: impl FnOnce(Option<(sharex_capture::PixelRect, sharex_capture::WindowInfo)>, &mut App) + 'static,
+) {
+    let vi = sharex_l10n::language().starts_with("vi");
+    let hint = live_picker_hint(vi).to_string();
+    cx.spawn(async move |cx| {
+        if !settle_delay.is_zero() {
+            cx.background_executor().timer(settle_delay).await;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("scrolling-live-picker".into())
+            .spawn(move || {
+                let res = scrolling::pick_live_region(&hint);
+                let _ = tx.send_blocking(res);
+            });
+        let live_res = match spawned {
+            Ok(_) => rx.recv().await.unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))),
+            Err(e) => Err(anyhow::anyhow!("spawning live picker failed: {e}")),
+        };
+        let _ = cx.update(move |cx| match live_res {
+            Ok(selection) => on_picked(selection, cx),
+            Err(e) => {
+                log::warn!("live scrolling picker unavailable, falling back to region overlay: {e:#}");
+                pick_with_region_overlay(active_monitor_mode, editor_options, cx, on_picked);
+            }
+        });
+    })
+    .detach();
+}
+
+fn spawn_scrolling_thread(
+    rect: sharex_capture::PixelRect,
+    window_handle: u64,
+    options: ScrollingOptions,
+    stop: Arc<AtomicBool>,
+) -> async_channel::Receiver<ScrollingOutcome> {
+    let (tx, rx) = async_channel::bounded(1);
+    let mut screen = ScreenTarget { rect, window: window_handle };
+    std::thread::Builder::new()
+        .name("scrolling-capture".into())
+        .spawn(move || {
+            let _esc = EscapeWatcher::start(stop.clone());
+            let saved_cursor = if options.scroll_method == scrolling::ScrollMethod::MouseWheel {
+                screen.move_cursor_into_region()
+            } else {
+                None
+            };
+            let outcome = scrolling::run_traninc(&mut screen, &options, &stop, |_| {});
+            ScreenTarget::restore_cursor(saved_cursor);
+            let dims = outcome
+                .image
+                .as_ref()
+                .map(|i| format!("{}x{}", i.width(), i.height()))
+                .unwrap_or_else(|| "none".into());
+            log::info!(
+                "Scrolling capture ended: {:?}, {:?}, {}, region {:?}, {:?} x{}",
+                outcome.status,
+                outcome.end_reason,
+                dims,
+                rect,
+                options.scroll_method,
+                options.scroll_amount
+            );
+            let _ = tx.send_blocking(outcome);
+        })
+        .map_err(|e| log::error!("starting the scrolling capture failed: {e:#}"))
+        .ok();
+    rx
+}
+
+/// TRANINC window-less scrolling capture (`ScrollingCaptureWindowIntegration.RunHiddenAsync`):
+/// picks a window/region live, captures with `run_traninc`, and sends the result straight to the
+/// task's Output (Image Editor by default, on the capture toolbar's monitor).
+fn run_hidden(task: TaskSettings, options: ScrollingCaptureOptions, cx: &mut App) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let restore_editor = crate::actions_toolbar::hide_editor_for_capture(cx);
+    {
+        let g = cx.default_global::<ScrollingCaptureGlobal>();
+        g.hidden_stop = Some(stop.clone());
+        g.restore_editor = restore_editor;
+    }
+    let active_monitor_mode = task.capture().region_capture_options.active_monitor_mode;
+    let editor_options = task.image_editor_options();
+    let delay = if restore_editor { Duration::from_millis(150) } else { Duration::ZERO };
+    pick_window_or_region(active_monitor_mode, editor_options, delay, cx, move |selection, cx| {
+        let Some((rect, target)) = selection else {
+            finish_hidden(cx);
+            return;
+        };
+        let show_region = options.show_region;
+        let loop_opts = loop_options(&options);
+        let rx = spawn_scrolling_thread(rect, target.handle, loop_opts, stop.clone());
+        cx.spawn(async move |cx| {
+            let border_handle = if show_region {
+                let region = sharex_record::PixelRect::new(rect.x, rect.y, rect.width, rect.height);
+                let opening = cx.update(|cx| {
+                    RegionOutlineWindow::open(
+                        region,
+                        tr(s::ScrollingCaptureWindow_Title),
+                        BorderAccent::Scrolling,
+                        cx,
+                    )
+                });
+                opening.await.ok()
+            } else {
+                None
+            };
+            let outcome = rx.recv().await.unwrap_or(ScrollingOutcome {
+                status: ScrollingStatus::Failed,
+                end_reason: ScrollingEndReason::CaptureFailed,
+                image: None,
+            });
+            let _ = cx.update(|cx| {
+                if let Some(handle) = border_handle {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                crate::sound::play(sharex_core::NotificationSound::ActionCompleted, &task);
+                let vi = sharex_l10n::language().starts_with("vi");
+                let note = outcome.end_reason.note(vi);
+                if let Some(image) = outcome.image {
+                    cx.global_mut::<ScrollingCaptureGlobal>().hidden_stop = None;
+                    cx.global_mut::<ScrollingCaptureGlobal>().restore_editor = false;
+                    crate::tasks::run_capture_task(image, Default::default(), task.clone(), cx);
+                    if let Some(note) = note {
+                        log::warn!("{note}");
+                        crate::notification::show_task_error(&task.general(), note, cx);
+                    }
+                } else {
+                    let msg = note.unwrap_or_else(|| tr(s::ScrollingCaptureWindow_Capture_failed));
+                    log::warn!("{msg}");
+                    crate::notification::show_task_error(&task.general(), msg, cx);
+                    finish_hidden(cx);
+                }
+            });
+        })
+        .detach();
+    });
+}
+
+fn finish_hidden(cx: &mut App) {
+    let restore = {
+        let g = cx.default_global::<ScrollingCaptureGlobal>();
+        g.hidden_stop = None;
+        std::mem::take(&mut g.restore_editor)
+    };
+    if restore {
+        cx.defer(crate::actions_toolbar::restore_editor);
+    }
+}
+
 /// `TaskHelpers.OpenScrollingCapture` (`ScrollingCaptureWindowIntegration.StartStopAsync`): opens the window, which
 /// starts picking a window, or, when it is open, starts or stops a capture in it.
 pub fn start_stop(task: TaskSettings, cx: &mut App) {
+    if let Some(stop) = cx.default_global::<ScrollingCaptureGlobal>().hidden_stop.clone() {
+        stop.store(true, Ordering::Relaxed);
+        return;
+    }
     if let Some(handle) = cx.default_global::<ScrollingCaptureGlobal>().window
         && handle.update(cx, |view, window, cx| view.start_stop(window, cx)).is_ok()
     {
+        return;
+    }
+    let stored = stored_options(&task, cx);
+    if hide_window_enabled(&stored) {
+        run_hidden(task, stored, cx);
         return;
     }
     // A request while the window is opening starts or stops a capture in it once it is open, as one made after does.
@@ -71,6 +329,7 @@ pub fn start_stop(task: TaskSettings, cx: &mut App) {
     // Width 900, Height 650, MinWidth 620, MinHeight 440, CenterScreen.
     let bounds = sharex_ui::window_place::centered(None, size(px(900.0), px(650.0)), cx);
     let title = SharedString::from(tr(s::ScrollingCaptureWindow_Title));
+    let restore_editor = crate::actions_toolbar::hide_editor_for_capture(cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some(title.clone()), appears_transparent: false, traffic_light_position: None }),
@@ -87,13 +346,17 @@ pub fn start_stop(task: TaskSettings, cx: &mut App) {
         window.set_window_title(&title);
         cx.new(|cx| ScrollingCaptureWindow::new(task, window, cx))
     });
-    opening.when_open(opened, cx, |opened, cx| match opened {
+    opening.when_open(opened, cx, move |opened, cx| match opened {
         Ok(handle) => {
+            cx.default_global::<ScrollingCaptureGlobal>().restore_editor = restore_editor;
             cx.default_global::<ScrollingCaptureGlobal>().window = Some(handle);
             // `Opened`: the first capture starts.
             let _ = handle.update(cx, |view, window, cx| view.start_stop(window, cx));
         }
-        Err(e) => log::error!("opening the Scrolling capture window failed: {e:#}"),
+        Err(e) => {
+            if restore_editor { crate::actions_toolbar::restore_editor(cx); }
+            log::error!("opening the Scrolling capture window failed: {e:#}");
+        }
     });
 }
 
@@ -329,6 +592,9 @@ impl ScrollingCaptureWindow {
                 && g.window.is_some()
             {
                 cx.global_mut::<ScrollingCaptureGlobal>().window = None;
+                if std::mem::take(&mut cx.global_mut::<ScrollingCaptureGlobal>().restore_editor) {
+                    cx.defer(crate::actions_toolbar::restore_editor);
+                }
             }
         }));
         Self {
@@ -371,8 +637,7 @@ impl ScrollingCaptureWindow {
         cx.notify();
     }
 
-    /// `SelectWindowAsync`: minimized, 250 ms, then Region Capture with window detection on and the task's active
-    /// monitor mode.
+    /// `SelectWindowAsync`: minimized, 250 ms, then live picker (with Region Capture fallback).
     fn select_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
         self.options_open = false;
@@ -381,51 +646,21 @@ impl ScrollingCaptureWindow {
         cx.notify();
         let active_monitor_mode = self.task.capture().region_capture_options.active_monitor_mode;
         let editor_options = self.task.image_editor_options();
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            let _ = this.update_in(cx, move |this, window, cx| {
-                let screenshot = match sharex_capture::capture_all() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        log::error!("capture failed: {e:#}");
-                        this.status = Status { text: e.to_string().into(), ..Status::of(ScrollingStatus::Failed) };
-                        this.busy = false;
-                        this.restore_and_activate(window, cx);
-                        cx.notify();
-                        return;
+        let view = cx.entity().downgrade();
+        let handle = window.window_handle();
+        pick_window_or_region(
+            active_monitor_mode,
+            editor_options,
+            Duration::from_millis(250),
+            cx,
+            move |selection, cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| this.selected(selection, window, cx));
                     }
-                };
-                let mut rc = sharex_core::settings::task::RegionCaptureOptions::default();
-                rc.active_monitor_mode = active_monitor_mode;
-                let mut options = crate::jobs::region_options(&rc);
-                options.allow_multiple_regions = false;
-                let screenshot = if active_monitor_mode {
-                    let pointer = sharex_capture::cursor_position().unwrap_or(screenshot.origin);
-                    let monitor = screenshot.monitors.iter().position(|m| m.bounds.contains(pointer.0, pointer.1)).unwrap_or(0);
-                    screenshot.restrict_to(monitor).unwrap_or(screenshot)
-                } else {
-                    screenshot
-                };
-                let view = cx.entity().downgrade();
-                let handle = window.window_handle();
-                let started = sharex_region::start(screenshot, options, editor_options, cx, move |result, _, cx| {
-                    let selection = match result {
-                        sharex_region::RegionResult::Captured { rect, window: Some(w), .. } if rect.width > 0 && rect.height > 0 => Some((rect, w)),
-                        _ => None,
-                    };
-                    let _ = handle.update(cx, |_, window, cx| {
-                        if let Some(view) = view.upgrade() {
-                            view.update(cx, |this, cx| this.selected(selection, window, cx));
-                        }
-                    });
                 });
-                if let Err(e) = started {
-                    log::error!("region capture failed: {e:#}");
-                    this.selected(None, window, cx);
-                }
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     /// The window region was picked, or not (`SelectWindowAsync` returning false: "Selection cancelled").
@@ -478,26 +713,23 @@ impl ScrollingCaptureWindow {
         }
         cx.notify();
         let options = loop_options(&self.options);
-        let (tx, rx) = async_channel::bounded(1);
-        let mut screen = ScreenTarget { rect, window: target.handle };
-        std::thread::Builder::new()
-            .name("scrolling-capture".into())
-            .spawn(move || {
-                let outcome = scrolling::run(&mut screen, &options, &stop, |_| {});
-                let _ = tx.send_blocking(outcome);
-            })
-            .map_err(|e| log::error!("starting the scrolling capture failed: {e:#}"))
-            .ok();
+        let rx = spawn_scrolling_thread(rect, target.handle, options, stop);
         cx.spawn_in(window, async move |this, cx| {
-            let (status, result) = rx.recv().await.unwrap_or((ScrollingStatus::Failed, None));
-            let tiles = match &result {
+            let outcome = rx.recv().await.unwrap_or(ScrollingOutcome {
+                status: ScrollingStatus::Failed,
+                end_reason: ScrollingEndReason::CaptureFailed,
+                image: None,
+            });
+            let tiles = match &outcome.image {
                 Some(image) => {
                     let image = image.clone();
                     sharex_ui::large_stack::spawn("scrolling-capture-tiles", move || tiles(&image)).await.map_err(|e| log::error!("{e}")).ok()
                 }
                 None => None,
             };
-            let _ = this.update_in(cx, move |this, window, cx| this.captured(status, result, tiles, window, cx));
+            let _ = this.update_in(cx, move |this, window, cx| {
+                this.captured(outcome.status, outcome.end_reason, outcome.image, tiles, window, cx)
+            });
         })
         .detach();
     }
@@ -508,11 +740,24 @@ impl ScrollingCaptureWindow {
         }
     }
 
-    fn captured(&mut self, status: ScrollingStatus, result: Option<RgbaImage>, tiles: Option<Vec<Tile>>, window: &mut Window, cx: &mut Context<Self>) {
+    fn captured(
+        &mut self,
+        status: ScrollingStatus,
+        end_reason: ScrollingEndReason,
+        result: Option<RgbaImage>,
+        tiles: Option<Vec<Tile>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_border(cx);
         self.capturing = false;
         self.busy = false;
-        self.status = Status::of(status);
+        let vi = sharex_l10n::language().starts_with("vi");
+        let mut s = Status::of(status);
+        if let Some(note) = end_reason.note(vi) {
+            s.text = note.into();
+        }
+        self.status = s;
         crate::sound::play(sharex_core::NotificationSound::ActionCompleted, &self.task);
         // `LoadImage`: the preview at the top left.
         if let Some(image) = result {
@@ -734,6 +979,11 @@ impl ScrollingCaptureWindow {
         };
         // `StackPanel Spacing="8"` of 32 high check boxes; ours are 34 with their 1px margins, so they sit 6 apart and
         // the stack gives back the outer margins.
+        let hide_label = if sharex_l10n::language().starts_with("vi") {
+            "Ẩn cửa sổ chụp cuộn (mở thẳng trình chỉnh sửa)"
+        } else {
+            "Hide scrolling capture window (send directly to editor)"
+        };
         let checks = div()
             .flex()
             .flex_col()
@@ -742,7 +992,8 @@ impl ScrollingCaptureWindow {
             .child(toggle("scroll-auto-top", tr(s::ScrollingCaptureWindow_Automatically_scroll_to_top), self.draft.auto_scroll_top, |o, v| o.auto_scroll_top = v, cx))
             .child(toggle("scroll-ignore-bottom", tr(s::ScrollingCaptureWindow_Auto_ignore_bottom_edge), self.draft.auto_ignore_bottom_edge, |o, v| o.auto_ignore_bottom_edge = v, cx))
             .child(toggle("scroll-show-region", tr(s::ScrollingCaptureWindow_Show_capture_region), self.draft.show_region, |o, v| o.show_region = v, cx))
-            .child(toggle("scroll-auto-upload", tr(s::ScrollingCaptureWindow_Automatically_upload_save), self.draft.auto_upload, |o, v| o.auto_upload = v, cx));
+            .child(toggle("scroll-auto-upload", tr(s::ScrollingCaptureWindow_Automatically_upload_save), self.draft.auto_upload, |o, v| o.auto_upload = v, cx))
+            .child(toggle("scroll-hide-window", hide_label, hide_window_enabled(&self.draft), set_hide_window, cx));
         let text_button = |id: &'static str, text: &'static str| sharex_ui::a11y::name(dialog::button_for(id, ButtonContent::Text, true, p), text).child(text);
         let buttons = div()
             .flex()
@@ -986,5 +1237,15 @@ mod tests {
         let t = tiles(&image);
         assert_eq!(t.len(), 3);
         assert_eq!((t[2].y, t[2].height), (TILE_ROWS * 2, 10));
+    }
+
+    #[test]
+    fn hide_window_defaults_true_and_round_trips_in_other() {
+        let mut opts = ScrollingCaptureOptions::default();
+        assert!(hide_window_enabled(&opts));
+        set_hide_window(&mut opts, false);
+        assert!(!hide_window_enabled(&opts));
+        set_hide_window(&mut opts, true);
+        assert!(hide_window_enabled(&opts));
     }
 }

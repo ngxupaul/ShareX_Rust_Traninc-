@@ -252,6 +252,7 @@ impl EditorView {
             self.run_effect(def, &def.defaults(), None, window, cx);
             return;
         }
+        self.bake_board(window, cx);
         let mut values = def.defaults();
         // Crop and Resize image start at the image size (`ShowEditorOperationDialog`).
         if matches!(def.kind, EffectKind::Operation(Operation::Crop | Operation::ResizeImage)) {
@@ -397,7 +398,7 @@ impl EditorView {
     /// on the current image when it is already known.
     fn run_effect(&mut self, def: &'static EffectDefinition, values: &Values, preview: Option<RgbaImage>, window: &mut Window, cx: &mut Context<Self>) {
         use sharex_icons::{app, image_editor};
-        let src = self.editor.document.image.clone();
+        let src = self.board_operation_source();
         let size = src.dimensions();
         let result = || preview.clone().unwrap_or_else(|| def.apply(&src, values));
         let (changes, note): (Changes, Option<(&'static str, String)>) = match def.kind {
@@ -418,7 +419,7 @@ impl EditorView {
                         (Changes::NONE, None)
                     } else {
                         let rect = sharex_annotate::Rect::from_xywh(values.int("x") as f32, values.int("y") as f32, w as f32, h as f32);
-                        let changes = self.editor.crop(rect);
+                        let changes = self.editor.crop_image(rect, &src);
                         if changes.any() {
                             self.apply_changes(changes, window, cx);
                             self.notify_size(image_editor::CROP, tr(s::MainViewModel_ImageCropped), cx);

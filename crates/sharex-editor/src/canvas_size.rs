@@ -39,6 +39,7 @@ pub(crate) struct CanvasResizePaint {
     fill: Rgba8,
     accent: Rgba8,
     checker: (Rgba8, Rgba8),
+    quick: bool,
 }
 
 /// WCAG contrast ratio of two colors.
@@ -73,6 +74,64 @@ impl EditorView {
         self.canvas_resize.is_some()
     }
 
+    pub(crate) fn quick_expand_edges_at(&self, p: Point<Pixels>, ctrl: bool) -> Edges {
+        if !self.tabbed
+            || self.editor.document.board.is_some()
+            || self.canvas_resize.is_some()
+            || self.editor.pending_crop.is_some()
+            || self.effect_panel_open()
+            || self.modal.is_some()
+            || matches!(
+                self.editor.tool,
+                sharex_annotate::EditorTool::Crop | sharex_annotate::EditorTool::CutOut
+            )
+        {
+            return Edges::NONE;
+        }
+        let rect = self.editor.document.image_rect();
+        let a = self.placement.to_window(rect.top_left());
+        let b = self.placement.to_window(rect.bottom_right());
+        let bounds = Rect::new(a.x.into(), a.y.into(), b.x.into(), b.y.into());
+        let edges = canvas_resize::hit_test(bounds, sharex_annotate::Point::new(p.x.into(), p.y.into()));
+        if edges.is_none() {
+            return Edges::NONE;
+        }
+        if !ctrl {
+            let grip = edges.handle_position(bounds);
+            if !self.show_expand_handles()
+                || (grip.x - f32::from(p.x)).abs() > 6.
+                || (grip.y - f32::from(p.y)).abs() > 6.
+            {
+                return Edges::NONE;
+            }
+        }
+        edges
+    }
+
+    pub(crate) fn quick_expand_cursor(&self) -> Option<CursorStyle> {
+        if self.canvas_resize.is_some() || self.pointer_down {
+            return None;
+        }
+        let ip = self.hover_point?;
+        let edges = self.quick_expand_edges_at(self.placement.to_window(ip), false);
+        (!edges.is_none()).then(|| cursor(edges))
+    }
+
+    pub(crate) fn start_quick_resize(&mut self, e: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let edges = self.quick_expand_edges_at(e.position, e.modifiers.control);
+        if edges.is_none() {
+            return false;
+        }
+        let rect = self.editor.document.image_rect();
+        self.commit_text(window, cx);
+        self.editor.pending_crop = None;
+        let start = self.placement.to_image(e.position);
+        self.quick_resize = true;
+        self.canvas_resize = Some(CanvasResize { rect, drag: Some((edges, start, rect)), hover: edges, saved_zoom: None, fill_picker: None });
+        cx.notify();
+        true
+    }
+
     /// The Canvas size item: opens the tool, or applies it when it is open (`OnCanvasSizeModeRequested`).
     pub(crate) fn toggle_canvas_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.canvas_resize.is_some() {
@@ -99,7 +158,7 @@ impl EditorView {
             let fit = (hw * FIT_FACTOR / w).min(hh * FIT_FACTOR / h);
             let effective = self.effective_zoom();
             if fit < effective * 0.99 {
-                let zoom = ((self.zoom * fit / effective * 100.0).floor() / 100.0).max(0.25);
+                let zoom = ((self.zoom * fit / effective * 100.0).floor() / 100.0).max(0.05);
                 if zoom < self.zoom {
                     saved_zoom = Some(self.zoom);
                     self.set_zoom(zoom, None, cx);
@@ -141,6 +200,7 @@ impl EditorView {
 
     /// Removes the frame and the room around the image, keeping the image where it is, and puts back the zoom.
     fn end_canvas_size(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_resize = false;
         let Some(state) = self.canvas_resize.take() else { return };
         self.scroll.x -= self.room.0;
         self.scroll.y -= self.room.1;
@@ -257,15 +317,53 @@ impl EditorView {
     /// What the canvas paints for the tool.
     pub(crate) fn canvas_size_paint(&self, p: &sharex_theme::Palette) -> Option<CanvasResizePaint> {
         let state = self.canvas_resize.as_ref()?;
-        Some(CanvasResizePaint { frame: state.rect, fill: self.editor.options.canvas_fill_color, accent: p.accent_start, checker: (p.checker_base, p.checker_alt) })
+        Some(CanvasResizePaint {
+            frame: state.rect,
+            fill: self.editor.options.canvas_fill_color,
+            accent: p.accent_start,
+            checker: (p.checker_base, p.checker_alt),
+            quick: self.quick_resize,
+        })
     }
 
-    /// The panel under the frame (`CreateCanvasResizePanel`, `PlaceCanvasResizePanel`): the new size, the fill
-    /// color, Apply and Cancel, on the toolbar background. It goes 14px below the frame, above it when there is no
-    /// room, else at the bottom of the view, kept 8px inside the view.
+    /// The panel under the frame (`CreateCanvasResizePanel`, `PlaceCanvasResizePanel`), or during
+    /// FastStone-style quick expand the compact dark size + per-side delta readout (`UpdateCanvasExpandPreview`).
     pub(crate) fn canvas_size_panel(&self, p: &sharex_theme::Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.canvas_resize.as_ref()?;
         let frame = self.canvas_frame_bounds()?;
+        if self.quick_resize {
+            let (left, top, right, bottom) =
+                canvas_resize::amounts(state.rect, self.editor.document.width(), self.editor.document.height());
+            let dragged = state.drag.map_or(state.hover, |(e, ..)| e);
+            let label = format_quick_expand_readout(
+                self.editor.document.width(),
+                self.editor.document.height(),
+                dragged,
+                (left, top, right, bottom),
+            );
+            let host = self.placement.host;
+            let (hx, hy) = (f32::from(host.origin.x), f32::from(host.origin.y));
+            let (hw, hh) = (f32::from(host.size.width), f32::from(host.size.height));
+            let est_w = (label.chars().count() as f32 * 7.0 + 16.0).max(120.0);
+            let est_h = 22.0;
+            let x = (frame.right + 8.0).clamp(hx + 4.0, (hx + hw - est_w - 4.0).max(hx + 4.0));
+            let y = (frame.bottom + 8.0).clamp(hy + 4.0, (hy + hh - est_h - 4.0).max(hy + 4.0));
+            return Some(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(hsla(Rgba8::argb(0xDC1E_1E1E)))
+                    .text_size(px(12.0))
+                    .text_color(hsla(Rgba8::WHITE))
+                    .whitespace_nowrap()
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
         // Panel size: 32px buttons in a 6px padded row, about 330px wide.
         const PANEL: (f32, f32) = (330.0, 46.0);
         const GAP: f32 = 14.0;
@@ -390,15 +488,33 @@ impl EditorView {
     }
 }
 
-/// Paints the tool (`UpdateCanvasResizeVisuals`): the room to be added in the fill color (a checkerboard when
-/// transparent), #8C000000 over the part to be cropped, the frame in the accent color over a black or white halo, and
-/// its eight 12px handles.
+/// Paints the tool (`UpdateCanvasResizeVisuals`), or during quick expand TRANINC's dashed
+/// DeepSkyBlue/OrangeRed preview rectangle (`UpdateCanvasExpandPreview`).
 pub(crate) fn paint(state: &CanvasResizePaint, image: (f32, f32), to_window: impl Fn(sharex_annotate::Point) -> Point<Pixels>, zoom: f32, window: &mut Window) {
     let to = |r: Rect| {
         let (a, b) = (to_window(r.top_left()), to_window(r.bottom_right()));
         Bounds::from_corners(a, b)
     };
     let image_rect = Rect::new(0.0, 0.0, image.0, image.1);
+    if state.quick {
+        let (l, t, r, b) = canvas_resize::amounts(state.frame, image.0.round() as u32, image.1.round() as u32);
+        let shrinking = l < 0 || t < 0 || r < 0 || b < 0;
+        let (stroke, tint) = if shrinking {
+            (Rgba8::rgb(0xFF4500), Rgba8::argb(0x28FF_4500))
+        } else {
+            (Rgba8::rgb(0x00BFFF), Rgba8::argb(0x2800_BFFF))
+        };
+        let frame = to(state.frame);
+        window.paint_quad(gpui::quad(
+            frame,
+            Corners::default(),
+            hsla(tint),
+            GEdges::all(px(1.5)),
+            hsla(stroke),
+            BorderStyle::Dashed,
+        ));
+        return;
+    }
     for r in canvas_resize::subtract(state.frame, image_rect) {
         let b = to(r);
         if state.fill.a == 0 {
@@ -441,6 +557,38 @@ pub(crate) fn paint(state: &CanvasResizePaint, image: (f32, f32), to_window: imp
     }
 }
 
+fn format_signed(n: i64) -> String {
+    if n > 0 {
+        format!("+{n}")
+    } else {
+        format!("{n}")
+    }
+}
+
+pub(crate) fn format_quick_expand_readout(
+    width: u32,
+    height: u32,
+    edges: Edges,
+    (left, top, right, bottom): (i64, i64, i64, i64),
+) -> String {
+    let new_w = width as i64 + left + right;
+    let new_h = height as i64 + top + bottom;
+    let mut sides = Vec::new();
+    if edges.left {
+        sides.push(format!("left {}", format_signed(left)));
+    }
+    if edges.top {
+        sides.push(format!("top {}", format_signed(top)));
+    }
+    if edges.right {
+        sides.push(format!("right {}", format_signed(right)));
+    }
+    if edges.bottom {
+        sides.push(format!("bottom {}", format_signed(bottom)));
+    }
+    format!("{new_w} × {new_h} px   ({})", sides.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,5 +598,27 @@ mod tests {
         assert_eq!(halo(Rgba8::rgb(0x0078D7)), Rgba8::BLACK);
         assert_eq!(halo(Rgba8::rgb(0x202020)), Rgba8::WHITE);
         assert!((contrast(Rgba8::BLACK, Rgba8::WHITE) - 21.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn quick_expand_readout_matches_traninc_format() {
+        assert_eq!(
+            format_quick_expand_readout(
+                100,
+                80,
+                Edges { right: true, bottom: true, ..Edges::NONE },
+                (0, 0, 20, -10),
+            ),
+            "120 × 70 px   (right +20, bottom -10)"
+        );
+        assert_eq!(
+            format_quick_expand_readout(
+                100,
+                80,
+                Edges { left: true, ..Edges::NONE },
+                (0, 0, 0, 0),
+            ),
+            "100 × 80 px   (left 0)"
+        );
     }
 }

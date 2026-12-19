@@ -24,8 +24,12 @@ fn windows() -> Vec<Opener> {
         ("hotkey settings", crate::hotkey_settings::open),
         ("application settings", crate::app_settings::open),
         ("mouse highlighter", crate::mouse_highlighter_settings::show),
-        ("destination settings", crate::destination_settings::open),
-        ("custom uploader settings", crate::custom_uploader_settings::open),
+        ("destination settings", |cx| {
+            crate::upload::with_disable_upload_policy_for_test(false, || crate::destination_settings::open(cx));
+        }),
+        ("custom uploader settings", |cx| {
+            crate::upload::with_disable_upload_policy_for_test(false, || crate::custom_uploader_settings::open(cx));
+        }),
         ("quick task menu editor", crate::quick_task_menu_editor::open),
         ("main window", |cx| {
             let _ = crate::main_window::open(cx);
@@ -34,7 +38,17 @@ fn windows() -> Vec<Opener> {
         ("main window, shown", crate::main_window::activate),
         ("drag and drop upload", |cx| crate::drag_drop_upload::show(None, cx)),
         ("auto capture", |cx| crate::auto_capture_window::show(TaskSettings::default(), cx)),
-        ("scrolling capture", |cx| crate::scrolling_capture_window::start_stop(TaskSettings::default(), cx)),
+        ("scrolling capture", |cx| {
+            AppState::get_mut(cx)
+                .config
+                .default_task_settings
+                .capture_settings
+                .get_or_insert_with(Default::default)
+                .scrolling_capture_options
+                .other
+                .insert("HideWindow".into(), serde_json::Value::Bool(false));
+            crate::scrolling_capture_window::start_stop(TaskSettings::default(), cx);
+        }),
         ("image effects presets", |cx| crate::image_effects_window::show_presets(None, cx)),
         ("clipboard upload", |cx| crate::upload_dialogs::show_clipboard_upload(TaskSettings::default(), cx)),
         ("actions toolbar", crate::actions_toolbar::show),

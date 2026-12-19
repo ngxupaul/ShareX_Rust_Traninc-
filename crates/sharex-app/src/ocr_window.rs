@@ -117,8 +117,6 @@ pub fn ocr_image(image: RgbaImage, file_path: Option<PathBuf>, task: TaskSetting
     if options.silent {
         return ocr_silently(image, file_path, task, options, on_closed, cx);
     }
-    // Links that are all default ones follow the language (`IsDefaultSettings`).
-    update_options(&task, cx, OcrOptions::refresh_default_service_links);
     show(image, file_path, task, on_closed, cx);
 }
 

@@ -12,6 +12,7 @@ pub mod after_capture_window;
 pub mod after_upload_window;
 pub mod actions_toolbar;
 pub mod actions_toolbar_editor;
+mod actions_toolbar_output;
 mod app_icon;
 pub mod app_settings;
 pub mod csharp_takeover;

@@ -5,10 +5,30 @@
 //! screen and the scrolling come through [`ScrollTarget`], which keeps the loop and the stitching testable without a
 //! screen.
 
-use crate::PixelRect;
+use crate::{PixelRect, WindowInfo};
+pub use crate::scrolling_stitcher::{
+    run_traninc, ScrollMatch, ScrollMatchKind, ScrollingCaptureFrame, ScrollingEndReason,
+    ScrollingOutcome, TranincStitcher,
+};
+
+/// Picks a window, control, or dragged box *live* without covering monitors or stealing focus
+/// (TRANINC `ScrollingCapturePicker.PickAsync`). Returns `Err` on platforms or environments where
+/// low-level hooks cannot be installed so callers can fall back to the region capture overlay.
+pub fn pick_live_region(hint: &str) -> anyhow::Result<Option<(PixelRect, WindowInfo)>> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::sys::windows::scroll_picker::pick_live_region(hint)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hint;
+        anyhow::bail!("live scrolling picker is only available on Windows")
+    }
+}
 use image::RgbaImage;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How the window is scrolled (`ScrollMethod`).
@@ -332,12 +352,82 @@ fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) {
     }
 }
 
+/// Watches `VK_ESCAPE` globally every 15 ms and latches a fresh press into `stop`, stopping
+/// automatically when dropped (`ScrollingCaptureManager.StartEscapeWatcher`).
+pub struct EscapeWatcher {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EscapeWatcher {
+    pub fn start(stop: Arc<AtomicBool>) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        let handle = std::thread::Builder::new()
+            .name("scroll-esc-watcher".into())
+            .spawn(move || {
+                // An Esc still held from region selection counts only after it is released.
+                let mut was_down = crate::input::is_escape_down();
+                while !done_bg.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                    let is_down = crate::input::is_escape_down();
+                    if is_down && !was_down {
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    was_down = is_down;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            })
+            .ok();
+        Self { done, handle }
+    }
+}
+
+impl Drop for EscapeWatcher {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// The screen region and window a scrolling capture works on.
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenTarget {
     pub rect: PixelRect,
     /// The window's native handle (`WindowInfo.handle`).
     pub window: u64,
+}
+
+impl ScreenTarget {
+    /// Moves the cursor to the center of the capture region if it is currently outside an inner
+    /// margin, returning `(previous_pos, moved_pos)` so the caller can restore it if untouched.
+    pub fn move_cursor_into_region(&self) -> Option<((i32, i32), (i32, i32))> {
+        let pos = crate::cursor_position()?;
+        let pad_x = 16.min(self.rect.width as i32 / 4);
+        let pad_y = 16.min(self.rect.height as i32 / 4);
+        let inside = pos.0 >= self.rect.x + pad_x
+            && pos.0 < self.rect.right() - pad_x
+            && pos.1 >= self.rect.y + pad_y
+            && pos.1 < self.rect.bottom() - pad_y;
+        if inside {
+            return None;
+        }
+        let target = (
+            self.rect.x + self.rect.width as i32 / 2,
+            self.rect.y + self.rect.height as i32 / 2,
+        );
+        crate::input::set_cursor_position(target.0, target.1).then_some((pos, target))
+    }
+
+    pub fn restore_cursor(saved: Option<((i32, i32), (i32, i32))>) {
+        if let Some((original, moved)) = saved
+            && crate::cursor_position() == Some(moved)
+        {
+            crate::input::set_cursor_position(original.0, original.1);
+        }
+    }
 }
 
 impl ScrollTarget for ScreenTarget {
@@ -347,7 +437,12 @@ impl ScrollTarget for ScreenTarget {
 
     fn scroll_to_top(&mut self) {
         crate::input::send_key_press(crate::input::Key::Home);
-        crate::input::send_scroll_message(self.window, crate::input::ScrollCommand::Top);
+        let target = crate::input::control_in_region(
+            self.rect.x + self.rect.width as i32 / 2,
+            self.rect.y + self.rect.height as i32 / 2,
+            self.window,
+        );
+        crate::input::send_scroll_message(target, crate::input::ScrollCommand::Top);
     }
 
     fn scroll(&mut self, method: ScrollMethod, amount: u32) {
@@ -365,8 +460,14 @@ impl ScrollTarget for ScreenTarget {
                 send_key_press(Key::PageDown);
             }
             ScrollMethod::ScrollMessage => {
+                // TRANINC: target the scrollable child control under the region, not only the top-level window.
+                let target = crate::input::control_in_region(
+                    self.rect.x + self.rect.width as i32 / 2,
+                    self.rect.y + self.rect.height as i32 / 2,
+                    self.window,
+                );
                 for _ in 0..amount {
-                    send_scroll_message(self.window, ScrollCommand::LineDown);
+                    send_scroll_message(target, ScrollCommand::LineDown);
                 }
             }
         }

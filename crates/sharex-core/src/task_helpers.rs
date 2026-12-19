@@ -170,8 +170,12 @@ mod tests {
         let mut config = ApplicationConfig::default();
         let task = TaskSettings::default();
         let name = get_file_name(&mut config, &task, Some("png"), &TaskMetadata::default());
-        assert_eq!(name.len(), 14);
-        assert!(name.ends_with(".png"));
+        let stamp = name.strip_suffix(".png").unwrap();
+        assert!(chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d_%H-%M-%S").is_ok(), "{name}");
+        let mut legacy = task.clone();
+        legacy.upload_settings.as_mut().unwrap().name_format_pattern = "%ra{10}".into();
+        let random = get_file_name(&mut config, &legacy, Some("png"), &TaskMetadata::default());
+        assert_eq!(random.strip_suffix(".png").unwrap().len(), 10);
         let meta = TaskMetadata {
             window_title: Some("Title".into()),
             process_name: Some("notepad".into()),

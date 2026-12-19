@@ -204,6 +204,10 @@ impl EditorView {
                     .on_click(choose(InsertPlacement::CanvasExpandDown, cx)),
             )
             .child(
+                option_button("insert-left", sharex_icons::app::ARROW_LEFT_TO_LINE, crate::tabs::trx("Left"), crate::tabs::trx("Expand the canvas to the left"), &p)
+                    .on_click(choose(InsertPlacement::CanvasExpandLeft, cx)),
+            )
+            .child(
                 option_button("insert-right", sharex_icons::app::ARROW_RIGHT_TO_LINE, tr(s::InsertImageDialogView_Right), tr(s::InsertImageDialogView_RightDescription), &p)
                     .on_click(choose(InsertPlacement::CanvasExpandRight, cx)),
             );

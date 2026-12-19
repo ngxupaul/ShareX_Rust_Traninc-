@@ -368,6 +368,9 @@ pub struct Annotation {
     pub end: Point,
     /// Rotation in degrees around the bounds center.
     pub rotation: f32,
+    /// Visible source pixels of a board picture. The original remains available.
+    pub picture_crop: Option<[u32; 4]>,
+    pub board_group: Option<Uuid>,
     pub kind: Kind,
 }
 
@@ -383,6 +386,8 @@ impl Annotation {
             start,
             end: start,
             rotation: 0.0,
+            picture_crop: None,
+            board_group: None,
             kind,
         }
     }
@@ -400,6 +405,15 @@ impl Annotation {
             Kind::Arrow { curve, style, .. } if *style != ArrowStyle::Modern => Some(curve),
             _ => None,
         }
+    }
+
+    pub fn is_board_card(&self) -> bool {
+        matches!(self.kind, Kind::Image { .. }) && self.tool == EditorTool::Image
+    }
+
+    pub fn picture_source(&self) -> Option<[u32; 4]> {
+        let Kind::Image { image, .. } = &self.kind else { return None };
+        Some(self.picture_crop.unwrap_or([0, 0, image.width(), image.height()]))
     }
 
     pub fn curve_mut(&mut self) -> Option<&mut Curve> {

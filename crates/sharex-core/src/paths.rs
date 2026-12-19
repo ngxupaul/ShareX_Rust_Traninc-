@@ -1018,13 +1018,26 @@ impl AppPaths {
                 }
             }
         }
-        self.personal_folder.join("Screenshots")
+        dirs::picture_dir()
+            .map(|pictures| pictures.join("TRANINC Capture"))
+            .unwrap_or_else(|| self.personal_folder.join("Screenshots"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_captures_use_pictures_unless_overridden() {
+        let paths = AppPaths { personal_folder: PathBuf::from("/personal"), portable: true, sandbox: false };
+        let mut c = crate::settings::ApplicationConfig::default();
+        let expected = dirs::picture_dir().map(|p| p.join("TRANINC Capture")).unwrap_or_else(|| PathBuf::from("/personal/Screenshots"));
+        assert_eq!(paths.screenshots_parent_folder(&c), expected);
+        c.use_custom_screenshots_path = true;
+        c.custom_screenshots_path = "custom-folder".into();
+        assert_eq!(paths.screenshots_parent_folder(&c), PathBuf::from("custom-folder"));
+    }
 
     #[test]
     fn the_known_hosts_file_is_in_the_personal_folder_and_none_in_the_sandbox() {

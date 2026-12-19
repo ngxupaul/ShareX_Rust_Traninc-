@@ -219,12 +219,11 @@ pub fn disable_update_check_policy() -> bool {
     *POLICY.get_or_init(|| system_option_boolean("DisableUpdateCheck"))
 }
 
-/// The `DisableUpload` system option (`SystemOptions.DisableUpload`), read from the registry once per run, as
-/// `SystemOptions.UpdateSystemOptions` does at startup: the upload menus are hidden and uploads are refused. Never set
-/// off Windows, which has no registry.
+/// The `DisableUpload` system option (`SystemOptions.DisableUpload`):
+/// TRANINC (`c37977d82`) locks uploads off unconditionally (ignoring registry values) so
+/// confidential QA data can never leave the machine through uploaders.
 pub fn disable_upload_policy() -> bool {
-    static POLICY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *POLICY.get_or_init(|| system_option_boolean("DisableUpload"))
+    true
 }
 
 /// The `DisableLogging` system option (`SystemOptions.DisableLogging`), read from the registry once per run: no log

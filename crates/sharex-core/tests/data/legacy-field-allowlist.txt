@@ -10,6 +10,10 @@
 #                exception. Fix the struct and remove the entry.
 
 [rust-only]
+ApplicationConfig.ActionsToolbarStickToEditor # TRANINC C# fork only: dock toolbar in editor header
+ApplicationConfig.ActionsToolbarOutputPreset # TRANINC C# fork only: distinguishes primary destination from copy/save extras
+ApplicationConfig.ActionsToolbarShowInCaptures # TRANINC C# fork only: toolbar capture visibility
+ApplicationConfig.TranincSettingsVersion # TRANINC C# fork only: migration marker
 HistorySettings.HistoryListHeight # Rust only (D246): the list's height when History shows the preview below it
 HistorySettings.PreviewBelowList # Rust only (D246): History shows the preview below the list instead of beside it
 RegionCaptureOptions.ShowFPS # ShareX 21 key the Avalonia app dropped; Region Capture frame rate display (D055)

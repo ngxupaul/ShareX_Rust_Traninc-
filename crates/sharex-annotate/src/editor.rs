@@ -10,9 +10,16 @@ use image::RgbaImage;
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod board;
 mod commands;
+mod document_storage;
+pub use document_storage::EditorDocument;
 mod image_ops;
 
+pub use board::{
+    BoardGuide, BoardGuideKind, BoardGuideLabel, BoardGuides, BoardLayout, BoardPlacement,
+    BoardResizeReadout, BoardResizeSnap,
+};
 pub use commands::{cut_out_rect, PASTE_OFFSET};
 pub use image_ops::ImageTransform;
 
@@ -65,6 +72,10 @@ impl Handle {
         }
     }
 
+    pub fn is_resize(self) -> bool {
+        self.direction() != (0, 0)
+    }
+
     pub const RESIZE: [Handle; 8] = [
         Handle::TopLeft,
         Handle::TopCenter,
@@ -82,11 +93,12 @@ impl Handle {
 pub struct Document {
     pub image: Arc<RgbaImage>,
     pub annotations: Vec<Annotation>,
+    pub board: Option<Rgba8>,
 }
 
 impl Document {
     pub fn new(image: RgbaImage) -> Self {
-        Self { image: Arc::new(image), annotations: Vec::new() }
+        Self { image: Arc::new(image), annotations: Vec::new(), board: None }
     }
 
     pub fn width(&self) -> u32 {
@@ -112,9 +124,11 @@ impl Document {
 
 #[derive(Clone, Debug)]
 struct Snapshot {
-    image: Arc<RgbaImage>,
+    image: document_storage::SnapshotImage,
     annotations: Vec<Annotation>,
     selected: Option<Uuid>,
+    board: Option<Rgba8>,
+    board_selection: Vec<Uuid>,
 }
 
 /// Undo and redo stacks of whole-document snapshots. Images are shared, so a snapshot is cheap.
@@ -166,9 +180,11 @@ enum Interaction {
     Idle,
     /// `straight`: Shift is drawing a straight segment in a freehand stroke (`_isFreehandStraightLine`).
     Drawing { id: Uuid, origin: Point, last: Point, moving: bool, ctrl_was_held: bool, straight: bool },
-    Moving { id: Uuid, last: Point, before: Snapshot },
+    Moving { id: Uuid, last: Point, before: Snapshot, board: Option<board::BoardMove> },
+    BoardMarquee { origin: Point, rect: Rect, initial: Vec<Uuid> },
+    BoardScale { handle: Handle, origin: Point, bounds: Rect, before: Snapshot, readout: Option<board::BoardResizeReadout> },
     /// `free` is the last pointer position handled without Shift: Shift keeps the proportions the shape had there.
-    Handle { id: Uuid, handle: Handle, origin: Point, free: Point, original: Annotation, before: Snapshot },
+    Handle { id: Uuid, handle: Handle, origin: Point, free: Point, original: Annotation, before: Snapshot, readout: Option<board::BoardResizeReadout> },
     /// A rectangle dragged for the Crop, Clone or Cut out tool.
     /// For Cut out, `vertical` is the cut direction once the drag passed the direction threshold.
     Region { tool: EditorTool, origin: Point, rect: Rect, vertical: Option<bool> },
@@ -218,10 +234,11 @@ impl std::ops::BitOrAssign for Changes {
 
 /// An editing session.
 pub struct Editor {
-    pub document: Document,
+    pub document: EditorDocument,
     pub tool: EditorTool,
     pub options: EditorOptions,
     selected: Option<Uuid>,
+    board_selection: Vec<Uuid>,
     interaction: Interaction,
     history: History,
     /// The number the next step annotation gets.
@@ -244,10 +261,11 @@ pub struct Editor {
 impl Editor {
     pub fn new(image: RgbaImage, options: EditorOptions) -> Self {
         Self {
-            document: Document::new(image),
+            document: EditorDocument::new(image),
             tool: EditorTool::Rectangle,
             options,
             selected: None,
+            board_selection: Vec::new(),
             interaction: Interaction::Idle,
             history: History::default(),
             next_step_number: 1,
@@ -306,6 +324,7 @@ impl Editor {
     /// The annotation being drawn, moved or resized right now.
     pub fn interacting_id(&self) -> Option<Uuid> {
         match self.interaction {
+            Interaction::Moving { .. } if self.board_selected_ids().len() > 1 => None,
             Interaction::Drawing { id, .. } | Interaction::Moving { id, .. } | Interaction::Handle { id, .. } => Some(id),
             _ => None,
         }
@@ -362,13 +381,15 @@ impl Editor {
 
     /// The topmost annotation under `p`; with `only_tool`, ignores annotations of other tools.
     pub fn hit_test(&self, p: Point, only_tool: Option<EditorTool>) -> Option<Uuid> {
-        self.document
-            .annotations
-            .iter()
-            .rev()
-            .filter(|a| only_tool.is_none_or(|t| a.tool == t))
-            .find(|a| a.hit_test(p, HIT_TOLERANCE, |a| self.step_radius(a)))
-            .map(|a| a.id)
+        let eligible = || self.document.annotations.iter().rev().filter(|a| only_tool.is_none_or(|t| a.tool == t));
+        let hit = |a: &&Annotation| a.hit_test(p, HIT_TOLERANCE, |a| self.step_radius(a));
+        if self.document.board.is_some() {
+            eligible().filter(|a| !a.is_board_card()).find(hit)
+                .or_else(|| eligible().filter(|a| a.is_board_card()).find(hit))
+                .map(|a| a.id)
+        } else {
+            eligible().find(hit).map(|a| a.id)
+        }
     }
 
     /// The topmost annotation under `p` that the active tool acts on (`HitTestActiveToolShape`): any annotation with
@@ -383,6 +404,14 @@ impl Editor {
 
     /// The handles of the selected annotation, in image pixels.
     pub fn handles(&self) -> Vec<(Handle, Point)> {
+        if let Some(r) = self.board_selection_bounds() {
+            return [
+                (Handle::TopLeft, r.top_left()),
+                (Handle::TopRight, Point::new(r.right, r.top)),
+                (Handle::BottomRight, r.bottom_right()),
+                (Handle::BottomLeft, Point::new(r.left, r.bottom)),
+            ].to_vec();
+        }
         let Some(a) = self.selected() else { return Vec::new() };
         // A text being created is not selected until it is committed.
         if self.drawing_id() == Some(a.id) || self.creating_text() == Some(a.id) {
@@ -442,7 +471,7 @@ impl Editor {
     // ----- commands -----
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { image: self.document.image.clone(), annotations: self.document.annotations.clone(), selected: self.selected }
+        Snapshot { image: document_storage::SnapshotImage::Live(self.document.image.clone()), annotations: self.document.annotations.clone(), selected: self.selected, board: self.document.board, board_selection: self.board_selected_ids().to_vec() }
     }
 
     /// Records `snapshot` (the state before a change that is already made) as an undo step.
@@ -488,10 +517,13 @@ impl Editor {
 
     fn restore(&mut self, s: Snapshot) -> Changes {
         self.history.edits += 1;
-        let image_changed = !Arc::ptr_eq(&s.image, &self.document.image);
-        self.document.image = s.image;
+        let image = s.image.restore();
+        let image_changed = !Arc::ptr_eq(&image, &self.document.image);
+        self.document.image = image;
         self.document.annotations = s.annotations;
+        self.document.board = s.board;
         self.selected = s.selected.filter(|id| self.document.find(*id).is_some());
+        self.board_selection = s.board_selection;
         self.coalesce = None;
         self.interaction = Interaction::Idle;
         self.pending_crop = None;
@@ -532,6 +564,7 @@ impl Editor {
         self.pending_crop = None;
         self.tool = tool;
         if tool != EditorTool::Select {
+            self.board_selection.clear();
             // Keep a selection of the new tool's kind, like the toolbar does for the options row.
             if self.selected().is_some_and(|a| a.tool != tool) {
                 self.selected = None;
@@ -541,19 +574,22 @@ impl Editor {
     }
 
     pub fn select(&mut self, id: Option<Uuid>) -> Changes {
-        if self.selected == id {
+        if self.selected == id && self.board_selection.len() <= 1 {
             return Changes::NONE;
         }
         self.selected = id;
+        self.board_selection.clear();
         self.coalesce = None;
         Changes::SELECTION
     }
 
     pub fn delete_selected(&mut self) -> Changes {
-        let Some(id) = self.selected else { return Changes::NONE };
+        if self.selected.is_none() { return Changes::NONE; }
         let before = self.snapshot();
-        self.document.annotations.retain(|a| a.id != id);
+        let ids = self.board_selected_ids().to_vec();
+        self.document.annotations.retain(|a| !ids.contains(&a.id));
         self.selected = None;
+        self.board_selection.clear();
         self.push_undo(before);
         Changes::SELECTION
     }
@@ -621,6 +657,7 @@ impl Editor {
         let before = self.snapshot();
         self.document.image = Arc::new(flattened);
         self.document.annotations.clear();
+        self.document.board = None;
         self.selected = None;
         self.push_undo(before);
         Changes::ALL
@@ -650,22 +687,18 @@ impl Editor {
 
     /// Crops the image to `rect` (image pixels), moving annotations with it.
     pub fn crop(&mut self, rect: Rect) -> Changes {
+        self.crop_image(rect, &self.document.image.clone())
+    }
+
+    pub fn crop_image(&mut self, rect: Rect, source: &RgbaImage) -> Changes {
         let bounds = rect.round_out();
         let image_rect = crate::geometry::IntRect { x: 0, y: 0, width: self.document.width(), height: self.document.height() };
         let Some(r) = bounds.intersect(&image_rect) else { return Changes::NONE };
         if r.width < 1 || r.height < 1 {
             return Changes::NONE;
         }
-        let before = self.snapshot();
-        let cropped = image::imageops::crop_imm(&*self.document.image, r.x as u32, r.y as u32, r.width, r.height).to_image();
-        self.document.image = Arc::new(cropped);
-        let (dx, dy) = (r.x as f32, r.y as f32);
-        for a in &mut self.document.annotations {
-            a.transform_points(|p| Point::new(p.x - dx, p.y - dy));
-        }
-        self.pending_crop = None;
-        self.push_undo(before);
-        Changes::ALL
+        let cropped = image::imageops::crop_imm(source, r.x as u32, r.y as u32, r.width, r.height).to_image();
+        self.apply_image_operation(cropped, ImageTransform::Translate { dx: -(r.x as f32), dy: -(r.y as f32) })
     }
 
     /// The resize handles of the pending crop (non-quick crop), shown while it waits for confirmation.
@@ -689,9 +722,33 @@ impl Editor {
         matches!(self.interaction, Interaction::CropDrag { .. })
     }
 
+    pub fn board_guides(&self) -> board::BoardGuides {
+        match &self.interaction {
+            Interaction::Moving { board: Some(drag), .. } => board::BoardGuides {
+                guides: drag.guides.into_iter().flatten().collect(),
+                selection: drag.selection,
+            },
+            _ => board::BoardGuides::default(),
+        }
+    }
+
+    pub fn board_resize_readout(&self) -> Option<board::BoardResizeReadout> {
+        match &self.interaction {
+            Interaction::Handle { readout, .. } | Interaction::BoardScale { readout, .. } => *readout,
+            _ => None,
+        }
+    }
+
     pub fn confirm_crop(&mut self) -> Changes {
+        self.confirm_crop_from(None)
+    }
+
+    pub fn confirm_crop_from(&mut self, source: Option<&RgbaImage>) -> Changes {
         match self.pending_crop.take() {
-            Some(r) => self.crop(r),
+            Some(r) => match source {
+                Some(source) => self.crop_image(r, source),
+                None => self.crop(r),
+            },
             None => Changes::NONE,
         }
     }
@@ -727,8 +784,16 @@ impl Editor {
             t => self.hit_test(p, Some(t)),
         };
         if let Some(id) = pick {
-            self.selected = Some(id);
-            self.interaction = Interaction::Moving { id, last: p, before: self.snapshot() };
+            if self.document.board.is_some() && self.tool == EditorTool::Select {
+                if !self.board_select(id, mods.shift) {
+                    return PressResult::None;
+                }
+            } else {
+                self.selected = Some(id);
+                self.board_selection.clear();
+            }
+            let board = self.document.board.map(|_| board::BoardMove::new(p));
+            self.interaction = Interaction::Moving { id, last: p, before: self.snapshot(), board };
             return PressResult::Moving;
         }
 
@@ -740,6 +805,13 @@ impl Editor {
         }
 
         if self.tool == EditorTool::Select || !self.tool.creates_annotation() {
+            if self.document.board.is_some() && self.tool == EditorTool::Select {
+                let initial = if mods.shift { self.board_selected_ids().to_vec() } else { Vec::new() };
+                let rect = Rect::from_points(p, p);
+                self.set_board_selection(initial.clone());
+                self.interaction = Interaction::BoardMarquee { origin: p, rect, initial };
+                return PressResult::Cropping;
+            }
             self.selected = None;
             return PressResult::None;
         }
@@ -759,8 +831,22 @@ impl Editor {
         };
         let id = annotation.id;
         // The new shape is added to the document right away so it is drawn with the others; it is
-        // committed to the history on release.
-        self.document.annotations.push(annotation);
+        // committed to the history on release. Highlights go below arrows/shapes/text, and on a board
+        // above the inserted pictures (5d6b85f72).
+        if matches!(annotation.kind, Kind::Highlight) {
+            let first_above_cards = if self.document.board.is_some() {
+                self.document.annotations.iter().rposition(Annotation::is_board_card).map_or(0, |i| i + 1)
+            } else {
+                0
+            };
+            let insert_idx = self.document.annotations[first_above_cards..]
+                .iter()
+                .position(|a| !a.is_effect())
+                .map_or(self.document.annotations.len(), |i| first_above_cards + i);
+            self.document.annotations.insert(insert_idx, annotation);
+        } else {
+            self.document.annotations.push(annotation);
+        }
         self.selected = Some(id);
         self.interaction = Interaction::Drawing { id, origin: p, last: p, moving: false, ctrl_was_held: mods.control, straight: false };
         PressResult::Drawing
@@ -768,6 +854,10 @@ impl Editor {
 
     /// Left button pressed on a selection handle of the selected annotation.
     pub fn press_handle(&mut self, handle: Handle, p: Point) {
+        if let Some(bounds) = self.board_selection_bounds() {
+            self.interaction = Interaction::BoardScale { bounds, origin: p, handle, before: self.snapshot(), readout: None };
+            return;
+        }
         let Some(a) = self.selected().cloned() else { return };
         let before = self.snapshot();
         if handle == Handle::SegmentCenter {
@@ -783,16 +873,31 @@ impl Editor {
                 }
             }
         }
-        self.interaction = Interaction::Handle { id: a.id, handle, origin: p, free: p, original: a, before };
+        self.interaction = Interaction::Handle { id: a.id, handle, origin: p, free: p, original: a, before, readout: None };
     }
 
     /// Pointer moved with the left button down.
     pub fn drag(&mut self, p: Point, mods: Modifiers) -> Changes {
+        self.drag_with_board(p, mods, 1., 20.)
+    }
+
+    pub fn drag_with_board(&mut self, p: Point, mods: Modifiers, zoom: f32, gap: f32) -> Changes {
         let image_rect = self.document.image_rect();
         match self.interaction.clone() {
             Interaction::Idle | Interaction::PlacingText => Changes::NONE,
             Interaction::CropDrag { handle, start, original } => {
                 self.pending_crop = Some(crate::crop::resize_bounds(handle, start, p, original, image_rect.width(), image_rect.height()));
+                Changes::CONTENT
+            }
+            Interaction::BoardMarquee { origin, initial, .. } => {
+                let rect = Rect::from_points(origin, p);
+                self.update_board_marquee(rect, &initial);
+                self.interaction = Interaction::BoardMarquee { origin, rect, initial };
+                Changes::SELECTION
+            }
+            Interaction::BoardScale { handle, origin, bounds, before, .. } => {
+                let readout = self.scale_board_selection(bounds, handle, p - origin, &before);
+                self.interaction = Interaction::BoardScale { handle, origin, bounds, before, readout };
                 Changes::CONTENT
             }
             Interaction::Region { tool, origin, .. } => {
@@ -805,20 +910,35 @@ impl Editor {
                 self.interaction = Interaction::Region { tool, origin, rect, vertical };
                 Changes::CONTENT
             }
-            Interaction::Moving { id, last, before } => {
-                if let Some(a) = self.document.find_mut(id) {
+            Interaction::Moving { id, last, before, mut board } => {
+                if let Some((drag, original)) = board.as_mut().zip(before.annotations.iter().find(|a| a.id == id)) {
+                    let delta = drag.displacement(self, original, &before, p, mods, zoom.max(0.01), gap);
+                    for a in self.document.annotations.iter_mut().filter(|a| before.board_selection.contains(&a.id)) {
+                        if let Some(original) = before.annotations.iter().find(|old| old.id == a.id) {
+                            *a = original.clone();
+                            a.move_by(delta.x, delta.y);
+                        }
+                    }
+                } else if let Some(a) = self.document.find_mut(id) {
                     a.move_by(p.x - last.x, p.y - last.y);
                 }
-                self.interaction = Interaction::Moving { id, last: p, before };
+                self.interaction = Interaction::Moving { id, last: p, before, board };
                 Changes::CONTENT
             }
-            Interaction::Handle { id, handle, origin, free, original, before } => {
+            Interaction::Handle { id, handle, origin, free, original, before, .. } => {
                 let rotation_center = self.bounds_of(&original).center();
+                let card_resize = self.resize_board_card(&original, handle, p - origin, zoom, mods.alt);
+                let readout = card_resize.map(|(_, readout)| readout);
                 if let Some(a) = self.document.find_mut(id) {
-                    apply_handle(a, &original, handle, origin, free, p, mods, rotation_center);
+                    if let Some((r, _)) = card_resize {
+                        a.start = r.top_left();
+                        a.end = r.bottom_right();
+                    } else {
+                        apply_handle(a, &original, handle, origin, free, p, mods, rotation_center);
+                    }
                 }
                 let free = if mods.shift { free } else { p };
-                self.interaction = Interaction::Handle { id, handle, origin, free, original, before };
+                self.interaction = Interaction::Handle { id, handle, origin, free, original, before, readout };
                 Changes::CONTENT
             }
             Interaction::Drawing { id, origin, last, moving, ctrl_was_held, mut straight } => {
@@ -875,10 +995,22 @@ impl Editor {
     }
 
     /// Left button released.
-    pub fn release(&mut self, p: Point, _mods: Modifiers) -> Changes {
+    pub fn release(&mut self, p: Point, mods: Modifiers) -> Changes {
+        self.release_from(p, mods, None)
+    }
+
+    pub fn release_from(&mut self, p: Point, _mods: Modifiers, source: Option<&RgbaImage>) -> Changes {
         match std::mem::replace(&mut self.interaction, Interaction::Idle) {
             Interaction::Idle => Changes::NONE,
             Interaction::CropDrag { .. } => Changes::CONTENT,
+            Interaction::BoardMarquee { .. } => Changes::SELECTION,
+            Interaction::BoardScale { before, .. } => {
+                if self.document.annotations != before.annotations {
+                    self.round_board_cards(&before.board_selection);
+                    self.push_undo(before);
+                }
+                Changes::SELECTION
+            }
             // A new text or speech balloon starts where the button is released and is edited first; it enters the
             // history when its text is committed.
             Interaction::PlacingText => {
@@ -894,7 +1026,10 @@ impl Editor {
             Interaction::Region { tool: EditorTool::Crop, rect, .. } => {
                 if rect.width() >= MIN_SHAPE_SIZE && rect.height() >= MIN_SHAPE_SIZE {
                     if self.options.quick_crop {
-                        return self.crop(rect);
+                        return match source {
+                            Some(source) => self.crop_image(rect, source),
+                            None => self.crop(rect),
+                        };
                     }
                     self.pending_crop = Some(rect);
                 }
@@ -902,13 +1037,13 @@ impl Editor {
             }
             Interaction::Region { tool: EditorTool::Clone, rect, .. } => {
                 if rect.width() >= MIN_SHAPE_SIZE && rect.height() >= MIN_SHAPE_SIZE {
-                    return self.clone_region(rect);
+                    return self.clone_region_from(rect, source);
                 }
                 Changes::CONTENT
             }
             Interaction::Region { rect, vertical, .. } => match vertical {
-                Some(true) if rect.width() > 0.0 => self.cut_out(rect.left.round() as i64, rect.right.round() as i64, true),
-                Some(false) if rect.height() > 0.0 => self.cut_out(rect.top.round() as i64, rect.bottom.round() as i64, false),
+                Some(true) if rect.width() > 0.0 => self.cut_out_from(rect.left.round() as i64, rect.right.round() as i64, true, source),
+                Some(false) if rect.height() > 0.0 => self.cut_out_from(rect.top.round() as i64, rect.bottom.round() as i64, false, source),
                 _ => Changes::CONTENT,
             },
             Interaction::Moving { id, before, .. } => {
@@ -935,6 +1070,15 @@ impl Editor {
                     return Changes::SELECTION;
                 }
 
+                if let Some(source) = source
+                    && let Some(a) = self.document.find_mut(id)
+                {
+                    let rect = a.rect();
+                    if let Kind::SmartEraser { fill } = &mut a.kind {
+                        *fill = EraserFill::configure(source, rect);
+                    }
+                }
+
                 // Committed: the snapshot before the shape existed goes to the undo stack.
                 let mut before = self.snapshot();
                 before.annotations.retain(|a| a.id != id);
@@ -958,9 +1102,13 @@ impl Editor {
                 self.selected = None;
                 Changes::SELECTION
             }
-            Interaction::Moving { before, .. } | Interaction::Handle { before, .. } => {
+            Interaction::Moving { before, .. } | Interaction::Handle { before, .. } | Interaction::BoardScale { before, .. } => {
                 self.document.annotations = before.annotations;
                 Changes::CONTENT
+            }
+            Interaction::BoardMarquee { initial, .. } => {
+                self.set_board_selection(initial);
+                Changes::SELECTION
             }
             Interaction::Region { .. } => Changes::CONTENT,
             Interaction::CropDrag { original, .. } => {
@@ -980,13 +1128,44 @@ impl Editor {
             return (true, Changes::CONTENT);
         }
         if self.selected.take().is_some() {
+            self.board_selection.clear();
             return (true, Changes::SELECTION);
         }
         (false, Changes::NONE)
     }
 
-    /// Moves the selection with the arrow keys.
+    /// Moves the selection with the arrow keys. On a board, consecutive nudges coalesce into one undo step
+    /// until another change happens or the host calls [`Editor::end_coalesce`].
     pub fn nudge_selected(&mut self, dx: f32, dy: f32) -> Changes {
+        const BOARD_NUDGE_GROUP: u64 = 0x5452_414E_494E_4301;
+        if self.document.board.is_some() {
+            let Some(anchor_id) = self.selected else { return Changes::NONE };
+            let ids = self.board_selected_ids().to_vec();
+            if ids.is_empty() || (dx == 0.0 && dy == 0.0) {
+                return Changes::NONE;
+            }
+            let before = self.snapshot();
+            for a in self.document.annotations.iter_mut().filter(|a| ids.contains(&a.id)) {
+                a.move_by(dx, dy);
+            }
+            self.history.edits += 1;
+            if self.coalesce != Some((BOARD_NUDGE_GROUP, anchor_id)) || self.history.undo.is_empty() {
+                self.push_undo(before);
+                self.coalesce = Some((BOARD_NUDGE_GROUP, anchor_id));
+            } else {
+                self.renumber_steps();
+            }
+            return Changes::CONTENT;
+        }
+        if self.board_selected_ids().len() > 1 {
+            let ids = self.board_selected_ids().to_vec();
+            let before = self.snapshot();
+            for a in self.document.annotations.iter_mut().filter(|a| ids.contains(&a.id)) {
+                a.move_by(dx, dy);
+            }
+            self.push_undo(before);
+            return Changes::CONTENT;
+        }
         self.modify_selected(|a| a.move_by(dx, dy))
     }
 
@@ -1050,6 +1229,12 @@ impl Editor {
         a.fill_color = o.fill_color_for(tool);
         a.shadow = shadow;
         match tool {
+            EditorTool::Text if o.plain_editor_text() => {
+                a.stroke_color = Rgba8::TRANSPARENT;
+                a.fill_color = Rgba8::TRANSPARENT;
+                a.stroke_width = 0.0;
+                a.shadow = None;
+            }
             EditorTool::Highlight | EditorTool::Blur | EditorTool::Pixelate | EditorTool::Spotlight => {
                 a.stroke_color = Rgba8::TRANSPARENT;
                 a.stroke_width = 0.0;
@@ -1750,6 +1935,74 @@ mod tests {
         // Moving the body leaves a placed tail where it is.
         e.nudge_selected(5.0, 0.0);
         assert_eq!(e.selected().unwrap().balloon_tail(), Some(Point::new(150.0, 90.0)));
+    }
+
+    #[test]
+    fn plain_text_migrates_once_and_ignores_shape_formatting() {
+        let mut e = editor();
+        e.options.text_font_size = 39.;
+        e.options.text_italic = true;
+        e.options.apply_traninc_text_style();
+        assert_eq!(e.options.text_font_size, 13.);
+        assert!(!e.options.text_italic && !e.options.text_bold);
+        e.options.text_font_size = 22.;
+        e.options.text_text_color = Rgba8::BLACK;
+        e.options.shadow = true;
+        e.options.text_thickness = 6;
+        e.options.text_border_color = Rgba8::WHITE;
+        e.options.text_horizontal_alignment = crate::TextAlignment::Center;
+        let json = serde_json::to_string(&e.options).unwrap();
+        e.options = serde_json::from_str(&json).unwrap();
+        e.options.apply_traninc_text_style();
+        let vis = e.options.visible_tool_options(EditorTool::Text);
+        assert!(vis.font_size && vis.font_family && vis.text_style && vis.text_color);
+        assert!(!vis.shadow && !vis.text_alignment && !vis.thickness && !vis.border_color);
+        assert!(e.options.visible_tool_options(EditorTool::SpeechBalloon).shadow);
+        e.set_tool(EditorTool::Text);
+        draw(&mut e, Point::new(10., 10.), Point::new(10., 10.));
+        let a = &e.document.annotations[0];
+        assert_eq!((a.stroke_width, a.stroke_color.a, a.fill_color.a), (0., 0, 0));
+        assert!(a.shadow.is_none());
+        let Kind::Text { style, .. } = &a.kind else { panic!("text") };
+        assert_eq!((style.font_size, style.color, style.alignment), (22., Rgba8::BLACK, crate::TextAlignment::Left));
+    }
+
+    #[test]
+    fn inactive_annotations_share_one_restored_bitmap_across_both_history_stacks() {
+        let original = RgbaImage::from_pixel(850, 500, image::Rgba([5, 55, 2, 185]));
+        let mut e = Editor::new(original.clone(), EditorOptions::default());
+        draw(&mut e, Point::new(10., 10.), Point::new(90., 90.));
+        draw(&mut e, Point::new(150., 10.), Point::new(250., 90.));
+        e.undo();
+        let selected = e.selected;
+        let edits = e.edit_count();
+        let annotations = e.document.annotations.clone();
+        let busy = e.document.image.clone();
+        e.compact_inactive();
+        assert!(e.document.loaded().is_some());
+        drop(busy);
+        for _ in 0..3 {
+            let old = std::sync::Arc::downgrade(&e.document.image);
+            e.compact_inactive();
+            assert!(old.upgrade().is_none());
+            assert!(e.document.loaded().is_none());
+            assert_eq!(e.document.width(), 850);
+            assert_eq!(e.document.annotations, annotations);
+            assert_eq!(*e.document.image, original);
+        }
+        assert_eq!((e.selected, e.edit_count()), (selected, edits));
+        assert!(!e.redo().image);
+        assert_eq!(e.document.annotations.len(), 2);
+        e.compact_inactive();
+        assert!(!e.undo().image);
+        assert_eq!(e.document.annotations, annotations);
+        e.flatten(RgbaImage::new(800, 400));
+        e.compact_inactive();
+        assert!(e.undo().image);
+        assert_eq!(*e.document.image, original);
+        assert_eq!(e.document.annotations, annotations);
+        assert!(e.redo().image);
+        assert_eq!(e.document.image.dimensions(), (800, 400));
     }
 
     #[test]

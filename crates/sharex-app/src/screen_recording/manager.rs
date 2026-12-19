@@ -2476,7 +2476,7 @@ mod tests {
 
         let normal_paths = sharex_core::AppPaths { sandbox: false, ..sandbox_paths };
         let normal_dir = recording_output_folder(&normal_paths, &config, &task, &metadata);
-        assert!(normal_dir.starts_with(personal.join("Screenshots")));
+        assert!(normal_dir.starts_with(normal_paths.screenshots_parent_folder(&config)));
         assert!(!personal.exists());
     }
 

@@ -6,6 +6,7 @@ pub mod application;
 pub mod compat;
 pub mod history;
 pub mod hotkeys;
+mod output;
 pub mod task;
 pub mod transfer;
 

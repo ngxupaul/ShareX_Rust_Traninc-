@@ -1,4 +1,4 @@
-//! Emoji drawn with Direct2D and DirectWrite (`WindowsEmojiBitmapRenderer.RenderWithDirect2D`). DirectWrite draws the
+//! Emoji and editor captions drawn with Direct2D and DirectWrite. DirectWrite draws the
 //! color layers Segoe UI Emoji has on Windows 11, the Fluent emoji; the cross-platform text engine only reads the
 //! older flat layers of the same font.
 
@@ -52,17 +52,29 @@ fn factories() -> Result<Factories> {
 pub(super) fn draw_emoji(glyph: &str, font_size: f32) -> Option<Pixmap> {
     FACTORIES.with(|cell| {
         let f = cell.get_or_init(|| factories().ok()).as_ref()?;
-        draw(f, glyph, font_size).ok().flatten()
+        draw(f, glyph, font_size, None).ok().flatten()
     })
 }
 
-fn draw(f: &Factories, glyph: &str, font_size: f32) -> Result<Option<Pixmap>> {
+pub(super) fn caption_mask(title: &str, size: f32, width: u32, height: u32) -> Option<Pixmap> {
+    if width == 0 || height == 0 || width > MAX_SIDE as u32 || height > 256 || !size.is_finite() || size <= 0. {
+        return None;
+    }
+    FACTORIES.with(|cell| {
+        let f = cell.get_or_init(|| factories().ok()).as_ref()?;
+        draw(f, title, size, Some((width, height))).ok().flatten()
+    })
+}
+
+fn draw(f: &Factories, glyph: &str, font_size: f32, caption: Option<(u32, u32)>) -> Result<Option<Pixmap>> {
+    use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_BOLD;
+    use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE;
     let text: Vec<u16> = glyph.encode_utf16().collect();
     unsafe {
         let format = f.dwrite.CreateTextFormat(
-            w!("Segoe UI Emoji"),
+            if caption.is_some() { w!("Segoe UI") } else { w!("Segoe UI Emoji") },
             None,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            if caption.is_some() { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             font_size,
@@ -72,10 +84,30 @@ fn draw(f: &Factories, glyph: &str, font_size: f32) -> Result<Option<Pixmap>> {
         let layout = f.dwrite.CreateTextLayout(&text, &format, MAX_SIDE, MAX_SIDE)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         layout.GetMetrics(&mut metrics)?;
+        if let Some((w, _)) = caption {
+            let available = w.saturating_sub(8).max(1) as f32;
+            if metrics.widthIncludingTrailingWhitespace > available && font_size > 8. {
+                let size = (font_size * available / metrics.widthIncludingTrailingWhitespace).max(8.);
+                let range = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: text.len() as u32,
+                };
+                layout.SetFontSize(size, range)?;
+                layout.GetMetrics(&mut metrics)?;
+            }
+        }
         // Room for color layers that overhang the line box.
         let margin = (font_size * 0.25).ceil();
         let width = (metrics.widthIncludingTrailingWhitespace + margin * 2.0).ceil().clamp(1.0, MAX_SIDE) as u32;
         let height = (metrics.height + margin * 2.0).ceil().clamp(1.0, MAX_SIDE) as u32;
+
+        let (width, height, origin) = if let Some((w, h)) = caption {
+            let x = (w as f32 - metrics.widthIncludingTrailingWhitespace) * 0.5;
+            let y = (h as f32 - metrics.height) * 0.5;
+            (w, h, Vector2 { X: x, Y: y })
+        } else {
+            (width, height, Vector2 { X: margin, Y: margin })
+        };
 
         let bitmap = f.wic.CreateBitmap(width, height, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -88,7 +120,8 @@ fn draw(f: &Factories, glyph: &str, font_size: f32) -> Result<Option<Pixmap>> {
         target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         target.BeginDraw();
         target.Clear(Some(&D2D1_COLOR_F::default()));
-        target.DrawTextLayout(Vector2 { X: margin, Y: margin }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        let options = if caption.is_some() { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT };
+        target.DrawTextLayout(origin, &layout, &brush, options);
         target.EndDraw(None, None)?;
 
         let stride = width * 4;
@@ -112,6 +145,14 @@ fn pixmap_from_pbgra(bgra: &[u8], width: u32, height: u32) -> Option<Pixmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn captions_fit_their_column() {
+        let mask = caption_mask("Thiết kế thanh công cụ", 42., 210, 48).expect("caption");
+        let mut ink = mask.pixels().iter().enumerate().filter(|(_, p)| p.alpha() != 0);
+        assert!(ink.next().is_some());
+        assert!(ink.all(|(i, _)| (1..209).contains(&(i % 210))));
+        assert!(caption_mask("test", 16., 0, 20).is_none());
+    }
 
     #[test]
     fn draws_a_color_emoji() {

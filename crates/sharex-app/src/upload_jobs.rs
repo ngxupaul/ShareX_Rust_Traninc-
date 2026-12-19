@@ -1020,9 +1020,9 @@ mod tests {
         assert!(!dl_sandbox.starts_with(&personal), "sandbox download folder {} must not be inside {}", dl_sandbox.display(), personal.display());
 
         let normal_paths = sharex_core::AppPaths { sandbox: false, ..sandbox_paths };
-        assert!(matches!(text_save_target(&normal_paths, &config, &task, "note.txt"), Some(ExistingFile::Use(p)) if p.starts_with(personal.join("Screenshots"))));
+        assert!(matches!(text_save_target(&normal_paths, &config, &task, "note.txt"), Some(ExistingFile::Use(p)) if p.starts_with(normal_paths.screenshots_parent_folder(&config))));
         let dl_normal = download_target_folder(&normal_paths, &config, &task);
-        assert!(dl_normal.starts_with(personal.join("Screenshots")));
+        assert!(dl_normal.starts_with(normal_paths.screenshots_parent_folder(&config)));
         assert!(!personal.exists(), "sandbox checks must not create personal_folder");
     }
 }

@@ -687,6 +687,10 @@
   "CustomUploadersConfigPath": null,
   "CustomHotkeysConfigPath": null,
   "CustomScreenshotsPath2": null,
+  "TranincSettingsVersion": 1,
+  "ActionsToolbarStickToEditor": false,
+  "ActionsToolbarShowInCaptures": false,
+  "ActionsToolbarOutputPreset": "Clipboard",
   "ActionsToolbarList": [
     "RectangleRegion",
     "PrintScreen",

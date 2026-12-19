@@ -8680,6 +8680,7 @@ name = "sharex-annotate"
 version = "0.2.0"
 dependencies = [
  "image",
+ "lz4_flex",
  "serde",
  "serde_json",
  "sharex-theme",

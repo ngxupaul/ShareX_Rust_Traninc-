@@ -6,6 +6,9 @@ pub mod toolbar;
 pub mod toolbar_items;
 pub mod tools;
 pub mod view;
+mod tabs;
+pub use tabs::{editor_handle, set_editor_header};
+mod tab_tools;
 mod overlays;
 pub mod cursors;
 mod drawn_cursors;
@@ -77,7 +80,7 @@ fn editor_window_options(options: &EditorOptions, screen: Option<TargetScreen>, 
     (window_options, state)
 }
 
-/// Opens the editor on `image` in its own window; the task gives the window once it is open (`sharex_ui::when_open`).
+/// Opens the editor on `image` in a document tab; the task gives the window once it is open (`sharex_ui::when_open`).
 pub fn open_editor_window(
     image: image::RgbaImage,
     path: Option<PathBuf>,
@@ -86,32 +89,7 @@ pub fn open_editor_window(
     screen: Option<TargetScreen>,
     cx: &mut App,
 ) -> gpui::Task<anyhow::Result<gpui::AnyWindowHandle>> {
-    let (window_options, state) = editor_window_options(&options, screen, cx);
-    let opening = gpui::open_window(window_options, cx, move |window, cx| {
-        let view = cx.new(|cx| {
-            let mut v = EditorView::new(image, options, config, cx);
-            if let Some(p) = &path {
-                v.remember_recent(p);
-            }
-            v.file_path = path;
-            if v.config.show_start_screen {
-                v.open_start_screen(cx);
-            }
-            if v.config.open_background_panel {
-                v.toggle_background_panel(cx);
-            }
-            v
-        });
-        window.set_window_title(&view.read(cx).title());
-        EditorView::watch_window_state(&view, state.maximized, window, cx);
-        let handle = view.focus_handle(cx);
-        window.focus(&handle, cx);
-        // Closing with unsaved changes asks first (`RequestClose`).
-        let v = view.clone();
-        window.on_window_should_close(cx, move |window, cx| v.update(cx, |v, cx| v.should_close(window, cx)));
-        view
-    });
-    cx.spawn(async move |_| opening.await.map(|(window, _)| window))
+    tabs::open(image, path, options, config, screen, None, cx)
 }
 
 /// Opens the editor for an after capture task (`TaskHelpers.AnnotateImage`): Continue or Enter calls `done` with
@@ -126,33 +104,7 @@ pub fn open_editor_task(
     cx: &mut App,
     done: impl FnOnce(Option<image::RgbaImage>, &mut App) + 'static,
 ) -> gpui::Task<anyhow::Result<gpui::AnyWindowHandle>> {
-    let (window_options, state) = editor_window_options(&options, screen, cx);
-    let opening = gpui::open_window(window_options, cx, move |window, cx| {
-        let view = cx.new(|cx| {
-            let mut v = EditorView::new(image, options, config, cx);
-            v.task = Some(Box::new(done));
-            if v.config.open_background_panel {
-                v.toggle_background_panel(cx);
-            }
-            v
-        });
-        window.set_window_title(&view.read(cx).title());
-        EditorView::watch_window_state(&view, state.maximized, window, cx);
-        let handle = view.focus_handle(cx);
-        window.focus(&handle, cx);
-        let v = view.clone();
-        window.on_window_should_close(cx, move |window, cx| {
-            if !v.update(cx, |v, cx| v.should_close(window, cx)) {
-                return false;
-            }
-            if let Some(done) = v.update(cx, |v, _| v.task.take()) {
-                cx.defer(move |cx| done(None, cx));
-            }
-            true
-        });
-        view
-    });
-    cx.spawn(async move |_| opening.await.map(|(window, _)| window))
+    tabs::open(image, None, options, config, screen, Some(Box::new(done)), cx)
 }
 
 /// Opens the toolbar customization dialog in its own window (`ShowToolbarEditor` of the task settings): `layout` is

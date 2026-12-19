@@ -143,6 +143,7 @@ impl Editor {
             a.start = Point::new(c.x - w / 2.0, c.y - h / 2.0);
             a.end = Point::new(c.x + w / 2.0, c.y + h / 2.0);
             a.kind = Kind::Image { image: SharedImage::new(image), path };
+            a.picture_crop = None;
         }
         self.selected = Some(id);
         self.push_undo(before);
@@ -152,7 +153,11 @@ impl Editor {
     /// Copies `rect` of the image (not the annotations) into a Clone annotation at the same place
     /// (`CloneRegion`).
     pub fn clone_region(&mut self, rect: Rect) -> Changes {
-        let image = &self.document.image;
+        self.clone_region_from(rect, None)
+    }
+
+    pub(super) fn clone_region_from(&mut self, rect: Rect, source: Option<&RgbaImage>) -> Changes {
+        let image = source.unwrap_or(&self.document.image);
         let left = rect.left.max(0.0).floor();
         let top = rect.top.max(0.0).floor();
         let right = rect.right.min(image.width() as f32).ceil();
@@ -160,7 +165,7 @@ impl Editor {
         if right <= left || bottom <= top {
             return Changes::CONTENT;
         }
-        let region = image::imageops::crop_imm(&**image, left as u32, top as u32, (right - left) as u32, (bottom - top) as u32).to_image();
+        let region = image::imageops::crop_imm(image, left as u32, top as u32, (right - left) as u32, (bottom - top) as u32).to_image();
         self.insert_image(region, Point::new(left, top), EditorTool::Clone, None)
     }
 
@@ -281,8 +286,12 @@ impl Editor {
     /// Removes the columns (`vertical`) or rows from `start` to `end` and joins the remaining parts;
     /// annotations inside the strip are removed and the ones after it move back (`EditorCore.CutOut`).
     pub fn cut_out(&mut self, start: i64, end: i64, vertical: bool) -> Changes {
+        self.cut_out_from(start, end, vertical, None)
+    }
+
+    pub(super) fn cut_out_from(&mut self, start: i64, end: i64, vertical: bool, source: Option<&RgbaImage>) -> Changes {
         let (start, end) = if start > end { (end, start) } else { (start, end) };
-        let image = self.document.image.clone();
+        let image = source.unwrap_or(&self.document.image);
         let length = if vertical { image.width() } else { image.height() } as i64;
         if start < 0 || end > length || start >= end || end - start >= length {
             return Changes::CONTENT;
@@ -291,18 +300,21 @@ impl Editor {
         let (w, h) = (image.width() as i64, image.height() as i64);
         let mut out = if vertical { RgbaImage::new((w - cut) as u32, h as u32) } else { RgbaImage::new(w as u32, (h - cut) as u32) };
         if vertical {
-            let left = image::imageops::crop_imm(&*image, 0, 0, start as u32, h as u32).to_image();
-            let right = image::imageops::crop_imm(&*image, end as u32, 0, (w - end) as u32, h as u32).to_image();
+            let left = image::imageops::crop_imm(image, 0, 0, start as u32, h as u32).to_image();
+            let right = image::imageops::crop_imm(image, end as u32, 0, (w - end) as u32, h as u32).to_image();
             image::imageops::replace(&mut out, &left, 0, 0);
             image::imageops::replace(&mut out, &right, start, 0);
         } else {
-            let upper = image::imageops::crop_imm(&*image, 0, 0, w as u32, start as u32).to_image();
-            let lower = image::imageops::crop_imm(&*image, 0, end as u32, w as u32, (h - end) as u32).to_image();
+            let upper = image::imageops::crop_imm(image, 0, 0, w as u32, start as u32).to_image();
+            let lower = image::imageops::crop_imm(image, 0, end as u32, w as u32, (h - end) as u32).to_image();
             image::imageops::replace(&mut out, &upper, 0, 0);
             image::imageops::replace(&mut out, &lower, 0, start);
         }
 
         let before = self.snapshot();
+        if source.is_some() {
+            self.remove_board_cards();
+        }
         let (s, e) = (start as f32, end as f32);
         let bounds: Vec<Rect> = self.document.annotations.iter().map(|a| self.bounds_of(a)).collect();
         let mut kept = Vec::with_capacity(bounds.len());

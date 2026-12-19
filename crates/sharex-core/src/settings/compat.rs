@@ -25,6 +25,12 @@ pub fn application_config(config: &mut ApplicationConfig, upload_disabled: bool)
     if upload_disabled {
         config.default_task_settings.after_capture_job.set(AfterCaptureTasks::UploadImageToHost, false);
     }
+    if config.traninc_settings_version < 1 {
+        if config.tray_left_click_action == crate::HotkeyType::RectangleRegion {
+            config.tray_left_click_action = crate::HotkeyType::ToggleActionsToolbar;
+        }
+        config.traninc_settings_version = 1;
+    }
     // 14.1.2 turned on `OverrideCLIPath` for a 32-bit system with an FFmpeg path; this port runs on 64-bit only.
     let saved = config.application_version.clone();
     if is_upgrade_from(&saved, "15.0.1") {
@@ -61,6 +67,41 @@ fn upgrade_capture_from_15_0_1(task: &mut TaskSettings) {
 mod tests {
     use super::*;
     use crate::settings::{FFmpegOptions, HotkeySettings, TaskSettingsCapture};
+
+    #[test]
+    fn traninc_tray_migration_runs_once() {
+        use crate::HotkeyType;
+        let mut config = ApplicationConfig { tray_left_click_action: HotkeyType::RectangleRegion, ..Default::default() };
+        application_config(&mut config, false);
+        assert_eq!(config.tray_left_click_action, HotkeyType::ToggleActionsToolbar);
+        assert_eq!(config.traninc_settings_version, 1);
+        config.tray_left_click_action = HotkeyType::RectangleRegion;
+        application_config(&mut config, false);
+        assert_eq!(config.tray_left_click_action, HotkeyType::RectangleRegion);
+        let mut custom = ApplicationConfig { tray_left_click_action: HotkeyType::OpenHistory, ..Default::default() };
+        application_config(&mut custom, false);
+        assert_eq!(custom.tray_left_click_action, HotkeyType::OpenHistory);
+    }
+
+    #[test]
+    fn traninc_new_profile_and_saved_overrides() {
+        let config = ApplicationConfig::default();
+        assert!(config.silent_run && config.actions_toolbar_run_at_startup);
+        assert!(!config.actions_toolbar_stick_to_editor);
+        assert!(!config.actions_toolbar_show_in_captures);
+        assert_eq!(config.current_output(), crate::CaptureOutputPreset::Editor);
+        let job = config.default_task_settings.after_capture_job;
+        assert!(job.contains(AfterCaptureTasks::SaveImageToFile | AfterCaptureTasks::CopyImageToClipboard | AfterCaptureTasks::AnnotateImage));
+        let saved: ApplicationConfig = serde_json::from_str(
+            r#"{"SilentRun":false,"ActionsToolbarRunAtStartup":false,"ActionsToolbarShowInCaptures":true,
+            "ActionsToolbarStickToEditor":true,"ActionsToolbarList":[],"ActionsToolbarOutputPreset":"File"}"#,
+        ).unwrap();
+        assert!(!saved.silent_run && !saved.actions_toolbar_run_at_startup);
+        assert!(saved.actions_toolbar_stick_to_editor && saved.actions_toolbar_show_in_captures);
+        assert!(saved.actions_toolbar_list.is_empty());
+        assert_eq!(saved.current_output(), crate::CaptureOutputPreset::File);
+        assert_eq!(serde_json::to_value(saved).unwrap()["ActionsToolbarStickToEditor"], true);
+    }
 
     #[test]
     fn versions_compare_part_by_part() {

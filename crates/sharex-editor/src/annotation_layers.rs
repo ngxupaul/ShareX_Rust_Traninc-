@@ -164,6 +164,14 @@ impl EffectTextures {
     pub fn take_evicted(&mut self) -> Vec<Arc<RenderImage>> {
         std::mem::take(&mut self.evicted)
     }
+
+    pub(crate) fn suspend(&mut self, stale: &mut Vec<Arc<RenderImage>>) {
+        self.pending.clear();
+        stale.append(&mut self.evicted);
+        for (_, tiles) in self.entries.drain(..) {
+            stale.extend(tiles.iter().map(|(_, image)| image.clone()));
+        }
+    }
 }
 
 /// What the GPU paints for the annotation being dragged.
@@ -305,11 +313,14 @@ fn is_spotlight(a: &Annotation) -> bool {
 }
 
 fn part_of(editor: &Editor, part: Part) -> Vec<&Annotation> {
-    let all = &editor.document.annotations;
-    let (Part::Below(id) | Part::Only(id) | Part::Above(id)) = part else { return all.iter().collect() };
+    let mut all: Vec<_> = editor.document.annotations.iter().collect();
+    let (Part::Below(id) | Part::Only(id) | Part::Above(id)) = part else { return all };
+    if editor.document.board.is_some() {
+        all.sort_by_key(|a| !a.is_board_card());
+    }
     let Some(index) = all.iter().position(|a| a.id == id) else { return Vec::new() };
-    let spotlight = is_spotlight(&all[index]);
-    all.iter()
+    let spotlight = is_spotlight(all[index]);
+    all.into_iter()
         .enumerate()
         .filter(|(i, a)| match (part, spotlight) {
             // Dragging a spotlight redraws all spotlights (they darken together), under everything else.
@@ -328,6 +339,7 @@ fn part_of(editor: &Editor, part: Part) -> Vec<&Annotation> {
 /// The whole-image copy dragging annotation `id` draws from: its effect's, or for a spotlight everything outside all
 /// spotlights, blurred and darkened by the strongest of them.
 fn effect_key(editor: &Editor, id: Uuid) -> Option<EffectKey> {
+    if editor.document.board.is_some() { return None; }
     let a = editor.document.find(id)?;
     if !is_spotlight(a) {
         return EffectKey::of(a);
@@ -345,6 +357,7 @@ fn effect_key(editor: &Editor, id: Uuid) -> Option<EffectKey> {
 /// How the GPU can paint the dragged annotation: a rectangle of an effect with a whole-image copy, or all spotlights.
 /// Other ellipses and rotated shapes are drawn by the CPU.
 fn gpu_plan(editor: &Editor, id: Uuid) -> Option<Plan> {
+    if editor.document.board.is_some() { return None; }
     let a = editor.document.find(id)?;
     if is_spotlight(a) {
         let (mut holes, mut patches) = (Vec::new(), Vec::new());
@@ -424,6 +437,13 @@ impl AnnotationLayers {
         // A shape only pressed, not yet moved or resized, stays as drawn at rest, so a click redraws nothing.
         // A text being typed is drawn on its own too, so each key draws only that text.
         let dragged = editor.interacting_id().filter(|id| editor.document.find(*id).is_some() && editor.interaction_changed());
+        let dragged = dragged.filter(|id| {
+            // Static markup layers would sample a stale board while the
+            // picture underneath is moving or being resized.
+            editor.document.board.is_none()
+                || !editor.document.find(*id).is_some_and(Annotation::is_board_card)
+                || !editor.document.annotations.iter().any(Annotation::is_effect)
+        });
         let Some(id) = dragged.or_else(|| editor.editing_text().filter(|id| editor.document.find(*id).is_some())) else {
             self.static_key = None;
             drop(&mut self.above, stale);

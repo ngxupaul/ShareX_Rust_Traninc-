@@ -137,7 +137,8 @@ impl Default for TaskSettings {
             description: String::new(),
             job: HotkeyType::None,
             use_default_after_capture_job: true,
-            after_capture_job: AfterCaptureTasks::CopyImageToClipboard
+            after_capture_job: AfterCaptureTasks::AnnotateImage
+                | AfterCaptureTasks::CopyImageToClipboard
                 | AfterCaptureTasks::SaveImageToFile,
             use_default_after_upload_job: true,
             after_upload_job: AfterUploadTasks::CopyURLToClipboard,
@@ -512,7 +513,7 @@ impl Default for TaskSettingsImage {
             image_auto_use_jpeg: true,
             image_auto_use_jpeg_size: 2048,
             image_auto_jpeg_quality: false,
-            file_exist_action: FileExistAction::Ask,
+            file_exist_action: FileExistAction::UniqueName,
             image_effect_presets: crate::image_effects::default_presets(),
             selected_image_effect_preset: 0,
             show_image_effects_window_after_capture: false,
@@ -1002,8 +1003,8 @@ impl Default for TaskSettingsUpload {
         Self {
             use_custom_time_zone: false,
             custom_time_zone: TimeZone::utc(),
-            name_format_pattern: "%ra{10}".into(),
-            name_format_pattern_active_window: "%pn_%ra{10}".into(),
+            name_format_pattern: "%y-%mo-%d_%h-%mi-%s".into(),
+            name_format_pattern_active_window: "%pn_%y-%mo-%d_%h-%mi-%s".into(),
             file_upload_use_name_pattern: false,
             file_upload_replace_problematic_characters: false,
             url_regex_replace: false,
@@ -1225,26 +1226,9 @@ pub struct OcrOptions {
 }
 
 impl OcrOptions {
-    /// `OCROptions.DefaultServiceLinks`, named in the current language.
+    /// Recognized text can be confidential. Only offer links explicitly saved by the user.
     pub fn default_service_links() -> Vec<OcrServiceLink> {
-        use sharex_l10n::{tools as t, tr};
-        vec![
-            OcrServiceLink::new(tr(t::OCROptions_Google_Translate), "https://translate.google.com/?sl=auto&tl=en&text={0}&op=translate"),
-            OcrServiceLink::new(tr(t::OCROptions_Google_Search), "https://www.google.com/search?q={0}"),
-            OcrServiceLink::new(tr(t::OCROptions_Google_Images), "https://www.google.com/search?q={0}&tbm=isch"),
-            OcrServiceLink::new(tr(t::OCROptions_Bing), "https://www.bing.com/search?q={0}"),
-            OcrServiceLink::new(tr(t::OCROptions_DuckDuckGo), "https://duckduckgo.com/?q={0}"),
-            OcrServiceLink::new(tr(t::OCROptions_DeepL), "https://www.deepl.com/translator#auto/en/{0}"),
-        ]
-    }
-
-    /// `TaskHelpers.OCRImage`: service links that are all default ones by name (or none) are replaced by the defaults
-    /// in the current language (`Helpers.IsDefaultSettings`), so they follow a language change.
-    pub fn refresh_default_service_links(&mut self) {
-        let defaults = Self::default_service_links();
-        if self.service_links.iter().all(|link| defaults.iter().any(|d| d.name == link.name)) {
-            self.service_links = defaults;
-        }
+        Vec::new()
     }
 }
 
@@ -2112,11 +2096,10 @@ mod image_capture_tools_tests {
     }
 
     #[test]
-    fn ocr_options_read_the_csharp_json_and_refresh_default_links() {
+    fn ocr_options_keep_saved_links_without_adding_web_defaults() {
         let defaults = OcrOptions::default();
         assert!(defaults.separate_paragraphs && !defaults.single_line && !defaults.silent);
-        assert_eq!(defaults.service_links.len(), 6);
-        assert_eq!(defaults.service_links[1].url, "https://www.google.com/search?q={0}");
+        assert!(defaults.service_links.is_empty());
 
         let json = r#"{"OCROptions":{"SingleLine":true,"Silent":true,"ServiceLinks":[{"Name":"Mine","Url":"https://example.com/?q={0}"}],"SelectedServiceLink":0,"WindowState":{"Location":"10, 20","Size":"900, 600","IsMaximized":true},"ResultPanelWidth":380.0}}"#;
         let capture: TaskSettingsCapture = serde_json::from_str(json).unwrap();
@@ -2128,13 +2111,6 @@ mod image_capture_tools_tests {
         let saved = serde_json::to_value(&capture).unwrap();
         assert_eq!(saved["OCROptions"]["ServiceLinks"][0]["Url"], "https://example.com/?q={0}");
 
-        // A custom link keeps the list; a list of default names only (or an empty one) is replaced.
-        let mut custom = ocr.clone();
-        custom.refresh_default_service_links();
-        assert_eq!(custom.service_links.len(), 1);
-        let mut renamed = OcrOptions { service_links: vec![defaults.service_links[3].clone()], ..OcrOptions::default() };
-        renamed.refresh_default_service_links();
-        assert_eq!(renamed.service_links, defaults.service_links);
         let null_links: TaskSettingsCapture = serde_json::from_str(r#"{"OCROptions":null}"#).unwrap();
         assert_eq!(null_links.ocr_options, OcrOptions::default());
     }

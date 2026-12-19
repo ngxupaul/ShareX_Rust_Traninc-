@@ -14,6 +14,7 @@ pub mod sk_path;
 pub mod sk_shader;
 pub mod sk_stroke;
 mod sys;
+pub use sys::{CombineDecoration, caption_mask, draw_combine_decoration, has_traninc_skia};
 pub mod text;
 
 use effects::{blur_reach, crop, gaussian_blur, highlight, pixelate, pixelate_bounds, pixmap_from_rgba, radius_to_sigma};
@@ -56,10 +57,11 @@ impl TextMeasure for EngineMeasure {
 #[derive(Default)]
 pub struct Renderer {
     source: Option<(ImageKey, Arc<Pixmap>)>,
+    board_source: Option<(ImageKey, Vec<Annotation>, Arc<Pixmap>)>,
     blurred: HashMap<u32, Arc<Pixmap>>,
     regions: HashMap<(Uuid, u64), Arc<(Pixmap, IntRect)>>,
     /// Pixmaps of image annotations, by image identity.
-    images: HashMap<ImageKey, Arc<Pixmap>>,
+    images: HashMap<(ImageKey, Option<[u32; 4]>), Arc<Pixmap>>,
     /// Emoji stickers, by code points and drawn size in device pixels.
     emoji: HashMap<EmojiKey, Arc<Pixmap>>,
     /// The annotation being drawn, moved or resized: its effect is drawn from a whole-image copy.
@@ -217,10 +219,39 @@ impl Renderer {
                 .unwrap_or_else(|| Pixmap::new(1, 1).unwrap()),
         );
         self.source = Some((key, pixmap.clone()));
+        self.board_source = None;
         self.blurred.clear();
         self.regions.clear();
         self.interaction.clear();
         pixmap
+    }
+
+    fn picture_effect_source(&mut self, document: &Document, base: &Arc<Pixmap>) -> Arc<Pixmap> {
+        let key = ImageKey::of(&document.image);
+        let cards = document.annotations.iter().filter(|a| a.is_board_card());
+        if let Some((base_key, cached, pixels)) = &self.board_source
+            && *base_key == key && cards.clone().eq(cached)
+        {
+            return pixels.clone();
+        }
+        let mut pixels = (**base).clone();
+        for picture in cards.clone() {
+            self.draw_annotation(&mut pixels, base, picture, View::identity(), &|_| 0.);
+        }
+        let pixels = Arc::new(pixels);
+        self.board_source = Some((key, cards.cloned().collect(), pixels.clone()));
+        self.regions.clear();
+        self.interaction.clear();
+        self.blurred.clear();
+        pixels
+    }
+
+    /// Composite of the board cards beneath markup, at source resolution.
+    pub fn board_bitmap(&mut self, document: &Document) -> Option<RgbaImage> {
+        document.board?;
+        let base = self.source(&document.image);
+        let pixels = self.picture_effect_source(document, &base);
+        RgbaImage::from_raw(pixels.width(), pixels.height(), effects::rgba_from_pixmap(&pixels))
     }
 
     /// Draws the effect of annotation `id` from a whole-image copy while it is dragged, as ShareX does: the copy is made
@@ -371,6 +402,18 @@ impl Renderer {
     ) {
         let source = self.source(&document.image);
         let all: Vec<&Annotation> = annotations.into_iter().collect();
+        let source = if document.board.is_some() {
+            for picture in all.iter().copied().filter(|a| a.is_board_card()) {
+                self.draw_annotation(target, &source, picture, view, step_radius);
+            }
+            if all.iter().any(|a| a.is_effect()) {
+                self.picture_effect_source(document, &source)
+            } else {
+                source
+            }
+        } else {
+            source
+        };
 
         // Spotlights darken everything outside all spotlight areas at once, below the other annotations
         // (`SpotlightOverlayControl`).
@@ -380,7 +423,7 @@ impl Renderer {
         }
 
         for a in all {
-            if matches!(a.kind, Kind::Spotlight { .. }) {
+            if matches!(a.kind, Kind::Spotlight { .. }) || (document.board.is_some() && a.is_board_card()) {
                 continue;
             }
             self.draw_annotation(target, &source, a, view, step_radius);
@@ -621,12 +664,14 @@ impl Renderer {
                 draw_text(target, transform, a.stroke_color, style.color);
             }
             Kind::Image { image, .. } => {
-                let key = ImageKey::of(&image.0);
+                let key = (ImageKey::of(&image.0), a.picture_crop);
                 let pixmap = self
                     .images
                     .entry(key)
                     .or_insert_with(|| {
-                        Arc::new(pixmap_from_rgba(image.width().max(1), image.height().max(1), image.0.as_raw()).unwrap_or_else(|| Pixmap::new(1, 1).unwrap()))
+                        let crop = a.picture_crop.map(|[x,y,w,h]| image::imageops::crop_imm(&*image.0,x,y,w,h).to_image());
+                        let image = crop.as_ref().unwrap_or(&image.0);
+                        Arc::new(pixmap_from_rgba(image.width().max(1), image.height().max(1), image.as_raw()).unwrap_or_else(|| Pixmap::new(1, 1).unwrap()))
                     })
                     .clone();
                 draw_stretched(target, &pixmap, rect, transform, self.exact);
@@ -673,15 +718,16 @@ impl Renderer {
     pub fn retain(&mut self, document: &Document) {
         let ids: std::collections::HashSet<Uuid> = document.annotations.iter().map(|a| a.id).collect();
         self.regions.retain(|(id, _), _| ids.contains(id));
-        let images: std::collections::HashSet<ImageKey> = document
+        let images: std::collections::HashSet<_> = document
             .annotations
             .iter()
             .filter_map(|a| match &a.kind {
-                Kind::Image { image, .. } => Some(ImageKey::of(&image.0)),
+                Kind::Image { image, .. } => Some((ImageKey::of(&image.0), a.picture_crop)),
                 _ => None,
             })
             .collect();
         self.images.retain(|k, _| images.contains(k));
+        if document.board.is_none() { self.board_source = None; }
     }
 }
 
@@ -1026,6 +1072,29 @@ mod tests {
         assert_eq!(out.get_pixel(11, 50).0, [0xF2, 0x3C, 0x3C, 255]);
         assert_eq!(out.get_pixel(50, 50).0, [255, 255, 255, 255]);
         assert_eq!(out.get_pixel(8, 50).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn board_effects_sample_cards_and_baking_keeps_the_markup() {
+        let mut editor = Editor::new(RgbaImage::from_pixel(12, 12, image::Rgba([85, 100, 130, 255])), EditorOptions::default());
+        editor.insert_board_picture(RgbaImage::from_pixel(10, 10, image::Rgba([202, 46, 25, 255])), None, Rgba8::WHITE, 4.);
+        let mut marker = Annotation::new(EditorTool::Highlight, Kind::Highlight, Point::new(1., 1.));
+        marker.end = Point::new(24., 8.);
+        marker.fill_color = Rgba8::argb(0xFFFFFF00);
+        editor.document.annotations.push(marker);
+        let mut renderer = Renderer::new();
+        let flatten = |renderer: &mut Renderer, editor: &Editor| renderer.flatten(&editor.document, &|a| editor.step_radius(a));
+        let shown = flatten(&mut renderer, &editor);
+        assert_ne!(shown[(3, 3)], shown[(20, 3)]);
+        let board = renderer.board_bitmap(&editor.document).unwrap();
+        assert_eq!(board[(20, 3)].0, [202, 46, 25, 255]);
+        assert_ne!(board[(20, 3)], shown[(20, 3)]);
+        editor.apply_image_operation(board, sharex_annotate::ImageTransform::None);
+        assert!(editor.document.board.is_none());
+        assert_eq!(editor.document.annotations.len(), 1);
+        assert_eq!(flatten(&mut renderer, &editor), shown);
+        editor.undo();
+        assert_eq!(flatten(&mut renderer, &editor), shown);
     }
 
     /// The shadow as it was drawn before it was limited to the shape's area: the black body drawn over the whole

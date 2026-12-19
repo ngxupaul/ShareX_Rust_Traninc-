@@ -373,6 +373,60 @@ pub fn is_minimized(native_handle: isize) -> bool {
     native_handle != 0 && unsafe { IsIconic(native_handle as windows_sys::Win32::Foundation::HWND) } != 0
 }
 
+#[path = "editor_placement.rs"]
+mod editor_placement;
+
+/// Move a reused capture editor to the floating toolbar's work area (TRANINC ca94d75b0).
+pub fn follow_capture_toolbar(editor: isize, toolbar: isize) {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsWindow, IsZoomed, SetWindowPos, ShowWindow, SW_MAXIMIZE, SW_RESTORE,
+        SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+    if !is_visible(toolbar) || is_minimized(toolbar) { return; }
+    let (editor, toolbar) = (editor as HWND, toolbar as HWND);
+    // SAFETY: both handles belong to our GPUI windows. The monitor info and frame
+    // buffers live through their calls and the move runs on the UI thread.
+    unsafe {
+        if IsWindow(editor) == 0 { return; }
+        let target = MonitorFromWindow(toolbar, MONITOR_DEFAULTTONEAREST);
+        if target.is_null() || target == MonitorFromWindow(editor, MONITOR_DEFAULTTONEAREST) { return; }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(target, &mut info) == 0 { return; }
+        let area = info.rcWork;
+        if is_minimized(editor as isize) { ShowWindow(editor, SW_RESTORE); }
+        let maximized = IsZoomed(editor) != 0;
+        if maximized { ShowWindow(editor, SW_RESTORE); }
+        let mut frame = RECT::default();
+        if GetWindowRect(editor, &mut frame) != 0
+            && let Some([x, y, w, h]) = editor_placement::placement(
+                [frame.left, frame.top, frame.right, frame.bottom],
+                [area.left, area.top, area.right, area.bottom],
+                GetDpiForWindow(editor), GetDpiForWindow(toolbar),
+            )
+        {
+            let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+            if SetWindowPos(editor, std::ptr::null_mut(), x, y, w, h, flags) != 0 {
+                // Crossing the DPI boundary sends WM_DPICHANGED synchronously.
+                // GPUI applies Windows' suggested rect, which can scale the
+                // requested destination size again. Once on the target screen,
+                // use the intended work-area rect at the now-current DPI.
+                let mut actual = RECT::default();
+                if MonitorFromWindow(editor, MONITOR_DEFAULTTONEAREST) == target
+                    && GetWindowRect(editor, &mut actual) != 0
+                    && [actual.left, actual.top, actual.right, actual.bottom] != [x, y, x + w, y + h]
+                {
+                    SetWindowPos(editor, std::ptr::null_mut(), x, y, w, h, flags);
+                }
+            }
+        }
+        if maximized { ShowWindow(editor, SW_MAXIMIZE); }
+    }
+}
+
 /// Brings a window to the front by its native handle (`SetForegroundWindow`), so that GPUI's activation after it, which
 /// presses Alt to win the foreground, presses it in this window rather than in the one in front (whose access keys
 /// would show). Call it outside GPUI's updates: the activation messages come in synchronously.
@@ -412,7 +466,139 @@ pub fn light_taskbar() -> Option<bool> {
 /// Keeps `window` out of screen captures and recordings (`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`), as the C#
 /// app does for the recording controls while recording natively (`ScreenRecordWindow.ApplyCaptureExclusion`).
 pub fn exclude_from_capture(window: &gpui::Window) {
-    if let Err(e) = sharex_record::sys::windows::exclude_window_from_capture(sharex_ui::native::native_handle(window)) {
-        log::debug!("Could not exclude the recording controls from capture: {e:#}");
+    set_capture_visibility(window, false);
+}
+
+pub fn set_capture_visibility(window: &gpui::Window, show: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+    let hwnd = sharex_ui::native::native_handle(window);
+    let affinity = if show { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+    if unsafe { SetWindowDisplayAffinity(hwnd as _, affinity) } == 0 {
+        log::warn!("Could not change capture visibility: {}", std::io::Error::last_os_error());
+        return false;
     }
+    true
+}
+
+// TRANINC `ForegroundWindowTracker.cs`: clicking a button on the floating capture toolbar makes the
+// toolbar the foreground window, so "Capture active window" captured the toolbar itself instead of
+// the user's app. This WinEvent hook remembers the last visible, non-minimized window of another
+// process so the toolbar can restore it before capturing.
+mod foreground_tracker {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::Once;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        SetForegroundWindow,
+    };
+
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+    const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+    type WinEventProc = unsafe extern "system" fn(
+        hook: *mut c_void,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        thread: u32,
+        time: u32,
+    );
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWinEventHook(
+            event_min: u32,
+            event_max: u32,
+            hmod_win_event_proc: *mut c_void,
+            pfn_win_event_proc: WinEventProc,
+            id_process: u32,
+            id_thread: u32,
+            dw_flags: u32,
+        ) -> *mut c_void;
+    }
+
+    static STARTED: Once = Once::new();
+    static LAST_EXTERNAL: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe fn is_usable(hwnd: HWND) -> bool {
+        !hwnd.is_null()
+            && unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+    }
+
+    unsafe fn remember(hwnd: HWND) {
+        if !unsafe { is_usable(hwnd) } {
+            return;
+        }
+        let mut pid = 0u32;
+        if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } != 0
+            && pid != unsafe { GetCurrentProcessId() }
+        {
+            LAST_EXTERNAL.store(hwnd as isize, Ordering::Relaxed);
+        }
+    }
+
+    unsafe extern "system" fn on_foreground_changed(
+        _hook: *mut c_void,
+        _event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        if id_object == 0 && id_child == 0 {
+            unsafe { remember(hwnd) };
+        }
+    }
+
+    pub fn start() {
+        STARTED.call_once(|| unsafe {
+            remember(GetForegroundWindow());
+            // Out-of-context hook delivers callbacks on this UI thread's message loop and lives
+            // for the duration of the process.
+            let _ = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                on_foreground_changed,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+        });
+    }
+
+    /// Restores the last external foreground window if it is still usable and not already active.
+    /// Returns `true` when `SetForegroundWindow` was issued so the caller can wait briefly (~150 ms)
+    /// for its title bar to redraw active before capturing.
+    pub fn restore_last_external() -> bool {
+        let raw = LAST_EXTERNAL.load(Ordering::Relaxed);
+        if raw == 0 {
+            return false;
+        }
+        let hwnd = raw as HWND;
+        unsafe {
+            if !is_usable(hwnd) {
+                return false;
+            }
+            if GetForegroundWindow() == hwnd {
+                return false;
+            }
+            SetForegroundWindow(hwnd) != 0
+        }
+    }
+}
+
+pub fn start_foreground_window_tracker() {
+    foreground_tracker::start();
+}
+
+pub fn restore_last_external_foreground() -> bool {
+    foreground_tracker::restore_last_external()
 }
