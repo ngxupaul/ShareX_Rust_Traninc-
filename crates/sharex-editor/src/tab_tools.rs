@@ -107,8 +107,13 @@ pub fn render_with_regions(
 ) -> Result<(RgbaImage, String), &'static str> {
     *stats = Comparison::default();
     let images: Vec<&RgbaImage> = images.iter().map(std::borrow::Borrow::borrow).collect();
-    if images.len() < 2 || images.iter().any(|im| im.width() == 0 || im.height() == 0) {
-        return Err("Select at least two valid images.");
+    let min_images = if o.mode == Mode::Combine { 1 } else { 2 };
+    if images.len() < min_images || images.iter().any(|im| im.width() == 0 || im.height() == 0) {
+        return Err(if o.mode == Mode::Combine {
+            "Add at least one image."
+        } else {
+            "Select at least two valid images."
+        });
     }
     let match_width = o.vertical || o.mode != Mode::Combine;
     let cross = |im: &RgbaImage| if match_width { im.width() } else { im.height() };

@@ -26,8 +26,33 @@ pub(crate) fn trx(en: &str) -> &str {
         "Design | Actual" => "Thiết kế | Thực tế",
         "Actual | Expected" => "Thực tế | Mong đợi",
         "Tab names" => "Tên thẻ",
+        "Custom" => "Tùy chỉnh",
+        "Options" => "Tùy chọn",
+        "Layout" => "Bố cục",
+        "Side by side (horizontal)" => "Đặt cạnh nhau (ngang)",
+        "Stacked (vertical)" => "Xếp chồng (dọc)",
         "Spacing" => "Khoảng cách",
+        "Spacing (px)" => "Khoảng cách (px)",
         "Margin" => "Lề",
+        "Margin (px)" => "Lề (px)",
+        "Titles" => "Tiêu đề",
+        "Title" => "Tiêu đề",
+        "Combine" => "Ghép ảnh",
+        "Add..." => "Thêm...",
+        "Add at least one image." => "Thêm ít nhất một ảnh.",
+        "image" => "ảnh",
+        "images" => "ảnh",
+        "Drag to arrange the order. Ctrl/Shift+click selects several; right-click for more." => {
+            "Kéo để sắp xếp thứ tự. Ctrl/Shift+nhấp để chọn nhiều; nhấp phải để xem thêm."
+        }
+        "Remove Unselected Images" => "Bỏ các ảnh không chọn",
+        "Number images (1, 2, 3...)" => "Đánh số ảnh (1, 2, 3...)",
+        "Soft drop shadow behind every image" => "Đổ bóng mềm phía sau mỗi ảnh",
+        "Scale the larger images down to the smallest one so they line up (never scales up)" => {
+            "Thu nhỏ ảnh lớn hơn về kích thước ảnh nhỏ nhất để thẳng hàng (không phóng to)"
+        }
+        "Click preview to zoom" => "Nhấp vào bản xem trước để phóng to",
+        "Processing..." => "Đang xử lý...",
         "Tolerance %" => "Dung sai %",
         "Min. area" => "Diện tích tối thiểu",
         "Move X" => "Dịch X",
@@ -65,7 +90,7 @@ pub(crate) fn trx(en: &str) -> &str {
         "Same height" => "Cùng chiều cao",
         "Same width" => "Cùng chiều rộng",
         "Shadow" => "Đổ bóng",
-        "Show titles" => "Tiêu đề",
+        "Show titles" => "Hiện tiêu đề",
         "Number images" => "Đánh số",
         "Highlight" => "Tô sáng",
         "Overlay" => "Chồng ảnh",
@@ -292,6 +317,22 @@ const PRESETS: [(&str, [&str; 2]); 5] = [
     ("Actual | Expected", ["Actual", "Expected"]),
     ("Tab names", ["", ""]),
 ];
+const COMBINE_TITLE_PRESETS: [(&str, [&str; 2]); 6] = [
+    ("Expected | Actual", ["Expected", "Actual"]),
+    ("Before | After", ["Before", "After"]),
+    ("Design | Actual", ["Design", "Actual"]),
+    ("Actual | Expected", ["Actual", "Expected"]),
+    ("Tab names", ["", ""]),
+    ("Custom", ["", ""]),
+];
+const CUSTOM_PRESET_INDEX: usize = COMBINE_TITLE_PRESETS.len() - 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CombineCombo {
+    Layout,
+    Background,
+    Titles,
+}
 #[derive(PartialEq, Eq)]
 struct PreviewKey {
     options: Options,
@@ -321,6 +362,9 @@ struct Tools {
     expanded: bool,
     fit_width: bool,
     titles: Vec<Entity<InputState>>,
+    preset_texts: Vec<String>,
+    title_preset: usize,
+    open_combo: Option<CombineCombo>,
     fields: Vec<(&'static str, Entity<InputState>)>,
     preview: Option<Preview>,
     // Combine renders all the sources in selected, regardless of which cards
@@ -511,6 +555,58 @@ impl Tools {
         }
     }
 
+    fn is_custom_preset(&self) -> bool {
+        self.title_preset >= CUSTOM_PRESET_INDEX
+    }
+
+    fn sync_custom_preset(&mut self, cx: &App) {
+        if self.options.mode != Mode::Combine || self.is_custom_preset() {
+            return;
+        }
+        let edited = self.selected.iter().any(|&id| {
+            let expected = self.preset_texts.get(id).map(String::as_str).unwrap_or("");
+            self.titles[id].read(cx).value().as_ref() != expected
+        });
+        if edited {
+            self.title_preset = CUSTOM_PRESET_INDEX;
+        }
+    }
+
+    fn apply_title_preset(&mut self, tabs: &[Tab], w: &mut Window, cx: &mut Context<Tabs>) {
+        if self.options.mode != Mode::Combine || self.is_custom_preset() {
+            return;
+        }
+        let (preset_name, values) = COMBINE_TITLE_PRESETS[self.title_preset];
+        let use_tab_names = preset_name == "Tab names";
+        for (pos, &id) in self.selected.iter().enumerate() {
+            let card_name = if let Some(tab) = tabs.get(id) {
+                title(tab, cx).trim_start_matches("• ").to_owned()
+            } else {
+                self.extras[id - tabs.len()].name.clone()
+            };
+            let text = if use_tab_names {
+                card_name
+            } else {
+                values
+                    .get(pos)
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(card_name)
+            };
+            if let Some(slot) = self.preset_texts.get_mut(id) {
+                *slot = text.clone();
+            }
+            self.titles[id].update(cx, |s, cx| s.set_value(text, w, cx));
+        }
+    }
+
+    fn after_list_changed(&mut self, tabs: &[Tab], w: &mut Window, cx: &mut Context<Tabs>) {
+        if !self.is_custom_preset() {
+            self.apply_title_preset(tabs, w, cx);
+        }
+    }
+
     fn key(&self, cx: &App) -> PreviewKey {
         let mut values: Vec<_> = self
             .fields
@@ -689,18 +785,21 @@ pub(crate) fn load_new(
 }
 
 fn thumbnail(image: &RgbaImage) -> Arc<RenderImage> {
-    let scale = (132.0 / image.width().max(1) as f64).min(96.0 / image.height().max(1) as f64);
+    // Twice C# CombineTabsWindow's 164x112 card thumbnail so cards stay sharp at 125%-200% DPI.
+    const W: u32 = 328;
+    const H: u32 = 224;
+    let scale = (W as f64 / image.width().max(1) as f64).min(H as f64 / image.height().max(1) as f64);
     let small = image::imageops::thumbnail(
         image,
         ((image.width() as f64 * scale).round() as u32).max(1),
         ((image.height() as f64 * scale).round() as u32).max(1),
     );
-    let mut thumb = RgbaImage::new(132, 96);
+    let mut thumb = RgbaImage::new(W, H);
     image::imageops::replace(
         &mut thumb,
         &small,
-        ((132 - small.width()) / 2) as i64,
-        ((96 - small.height()) / 2) as i64,
+        ((W - small.width()) / 2) as i64,
+        ((H - small.height()) / 2) as i64,
     );
     surface::render_image(&thumb, 0, 0, thumb.width(), thumb.height())
 }
@@ -966,6 +1065,8 @@ impl Tabs {
             .iter()
             .map(|&(label, v)| (label, input(v, w, cx)))
             .collect();
+        let title_preset = if self.tabs.len() == 2 { 0 } else { 4 };
+        let mut preset_texts = Vec::with_capacity(self.tabs.len());
         let titles = (0..self.tabs.len())
             .map(|i| {
                 let name = if self.tabs.len() == 2 {
@@ -973,9 +1074,16 @@ impl Tabs {
                 } else {
                     title(&self.tabs[i], cx).trim_start_matches("• ").into()
                 };
+                preset_texts.push(name.clone());
                 input(name, w, cx)
             })
             .collect();
+        let initial_marked = if mode == Mode::Combine && !selected.is_empty() {
+            vec![self.active.min(selected.len() - 1)]
+        } else {
+            Vec::new()
+        };
+        let initial_anchor = initial_marked.first().copied();
         let mut tools = Tools {
             key: None,
             scaling_suggested: false,
@@ -983,10 +1091,13 @@ impl Tabs {
             fit_width: false,
             fields,
             titles,
+            preset_texts,
+            title_preset,
+            open_combo: None,
             preview: None,
             selected,
-            marked: Vec::new(),
-            anchor: None,
+            marked: initial_marked,
+            anchor: initial_anchor,
             menu: None,
             extras: Vec::new(),
             strip: ScrollHandle::new(),
@@ -1065,7 +1176,8 @@ impl Tabs {
         let t = self.tools.as_mut().unwrap();
         t.key = Some(key);
         t.expanded = false;
-        if t.selected.len() < 2 {
+        let min_needed = if t.options.mode == Mode::Combine { 1 } else { 2 };
+        if t.selected.len() < min_needed {
             return;
         }
         let pause = cx.background_executor().timer(self.preview_delay);
@@ -1085,9 +1197,10 @@ impl Tabs {
 
     fn start_render(&mut self, preview: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(tool) = &self.tools else { return };
+        let min_needed = if tool.options.mode == Mode::Combine { 1 } else { 2 };
         if self.busy
             || self.rendering
-            || tool.selected.len() < 2
+            || tool.selected.len() < min_needed
             || (tool.options.mode != Mode::Combine && tool.selected.len() != 2)
         {
             return;
@@ -1397,6 +1510,7 @@ impl Tabs {
                             .to_owned();
                         let i = t.titles.len();
                         t.titles.push(input(&name, w, cx));
+                        t.preset_texts.push(name.clone());
                         t.extras.push(ExtraSource {
                             name,
                             thumb: thumbnail(&image),
@@ -1404,6 +1518,7 @@ impl Tabs {
                         });
                         t.selected.push(i);
                         t.mark(i, false, false);
+                        t.after_list_changed(&this.tabs, w, cx);
                         let strip = t.strip.clone();
                         let last = t.selected.len() - 1;
                         cx.on_next_frame(w, move |_, _, cx| {
@@ -1435,6 +1550,7 @@ impl Tabs {
                             .and_then(|n| n.to_str())
                             .unwrap_or("Image");
                         t.titles.push(input(name, w, cx));
+                        t.preset_texts.push(name.to_owned());
                     }
                     this.add(
                         Request {
@@ -1486,8 +1602,1063 @@ impl Tabs {
         let _ = w.drop_image(preview.image);
         Some(preview.result)
     }
+}
 
-    fn dialog(&self, w: &Window, p: &sharex_theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+fn dialog_button(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    primary: bool,
+    enabled: bool,
+    min_width: f32,
+    p: &sharex_theme::Palette,
+) -> Stateful<Div> {
+    let hover = hsla(if primary {
+        p.accent_light1
+    } else {
+        p.control_background_hover
+    });
+    let mut btn = div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(min_width))
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(4.))
+        .border_1()
+        .whitespace_nowrap()
+        .font_weight(if primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        });
+    if !enabled {
+        btn = btn
+            .bg(hsla(p.control_background_disabled))
+            .border_color(hsla(p.border))
+            .text_color(hsla(p.text_disabled));
+    } else if primary {
+        btn = btn
+            .cursor_pointer()
+            .bg(sharex_ui::accent_gradient(p))
+            .border_color(hsla(p.accent_border))
+            .text_color(hsla(p.accent_foreground))
+            .hover(move |s| s.bg(hover));
+    } else {
+        btn = btn
+            .cursor_pointer()
+            .bg(hsla(p.control_background))
+            .border_color(hsla(p.border))
+            .text_color(hsla(p.text))
+            .hover(move |s| s.bg(hover));
+    }
+    let label: SharedString = text.into();
+    btn.child(trx(&label).to_string())
+}
+
+fn combine_number_box(
+    id: &'static str,
+    state: &Entity<InputState>,
+    p: &sharex_theme::Palette,
+    cx: &mut Context<Tabs>,
+) -> impl IntoElement {
+    let parsed = state.read(cx).value().trim().parse::<i64>().ok();
+    let can_up = parsed.is_none_or(|v| v < 500);
+    let can_down = parsed.is_none_or(|v| v > 0);
+    let step = |delta: i64, state: Entity<InputState>, entity: WeakEntity<Tabs>| {
+        move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
+            let current = state.read(cx).value().trim().parse::<i64>().unwrap_or(0);
+            let next = (current + delta).clamp(0, 500);
+            state.update(cx, |s, cx| s.set_value(next.to_string(), w, cx));
+            let _ = entity.update(cx, |_, cx| cx.notify());
+        }
+    };
+    let entity = cx.entity().downgrade();
+    let up = sharex_ui::form::spin_button(
+        SharedString::from(format!("{id}-up")),
+        true,
+        can_up,
+        p,
+        step(5, state.clone(), entity.clone()),
+    );
+    let down = sharex_ui::form::spin_button(
+        SharedString::from(format!("{id}-down")),
+        false,
+        can_down,
+        p,
+        step(-5, state.clone(), entity),
+    );
+    sharex_ui::form::text_box_frame(true, p)
+        .w_full()
+        .h(px(32.))
+        .pl(px(8.))
+        .pr(px(0.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(sharex_ui::text_menu::input(
+                    Input::new(state).appearance(false).px_0().py_0(),
+                    state,
+                )),
+        )
+        .child(sharex_ui::text_menu::keeps_press(
+            div().h_full().flex().child(up).child(down),
+        ))
+}
+
+impl Tabs {
+    fn render_combine_combo(
+        &self,
+        which: CombineCombo,
+        id: &'static str,
+        list_id: &'static str,
+        items: &[&str],
+        selected: usize,
+        enabled: bool,
+        open: bool,
+        w: &mut Window,
+        p: &sharex_theme::Palette,
+        cx: &mut Context<Self>,
+        on_select: impl Fn(&mut Tabs, usize, &mut Window, &mut Context<Tabs>) + 'static,
+    ) -> AnyElement {
+        let labels: Vec<SharedString> = items
+            .iter()
+            .map(|&item| SharedString::from(trx(item).to_owned()))
+            .collect();
+        let current = labels
+            .get(selected)
+            .cloned()
+            .unwrap_or_else(|| SharedString::from(""));
+        let on_select = std::rc::Rc::new(on_select);
+        let entity = cx.entity().downgrade();
+        let select = std::rc::Rc::new({
+            let entity = entity.clone();
+            let on_select = on_select.clone();
+            move |index: usize, w: &mut Window, cx: &mut App| {
+                let _ = entity.update(cx, |this, cx| {
+                    if let Some(t) = &mut this.tools {
+                        t.open_combo = None;
+                    }
+                    on_select(this, index, w, cx);
+                    w.focus(&this.focus, cx);
+                    cx.notify();
+                });
+            }
+        });
+        let set_open = {
+            let entity = entity.clone();
+            move |want_open: bool, _: &mut Window, cx: &mut App| {
+                let _ = entity.update(cx, |this, cx| {
+                    if let Some(t) = &mut this.tools {
+                        t.open_combo = want_open.then_some(which);
+                        t.menu = None;
+                    }
+                    cx.notify();
+                });
+            }
+        };
+        let nav = sharex_ui::combo::state(id, w, cx);
+        let trigger = sharex_ui::form::combo_box(id, current, 160., enabled, open, p)
+            .w_full()
+            .h(px(32.))
+            .when(enabled, |d| {
+                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(t) = &mut this.tools {
+                        t.menu = None;
+                        t.open_combo = if t.open_combo == Some(which) {
+                            None
+                        } else {
+                            Some(which)
+                        };
+                        cx.notify();
+                    }
+                }))
+            });
+        let trigger: AnyElement = if enabled {
+            let keys = sharex_ui::combo::ComboKeys::new(
+                open,
+                labels.clone(),
+                Some(selected),
+                set_open,
+                {
+                    let select = select.clone();
+                    move |i, w, cx| select(i, w, cx)
+                },
+            );
+            sharex_ui::combo::keyboard(trigger, &nav, keys, p, w, cx).into_any_element()
+        } else {
+            trigger.into_any_element()
+        };
+        let mut wrap = div().relative().w_full().child(trigger);
+        if open && enabled {
+            let list = sharex_ui::form::combo_list(
+                list_id,
+                labels,
+                selected,
+                250.,
+                nav.read(cx).list(),
+                p,
+                move |i, w, cx| select(i, w, cx),
+            );
+            wrap = wrap.child(
+                div()
+                    .absolute()
+                    .top(px(34.))
+                    .left_0()
+                    .child(
+                        sharex_ui::dismiss::popup(
+                            gpui::anchored()
+                                .snap_to_window_with_margin(px(4.))
+                                .child(list),
+                        )
+                        .with_priority(3),
+                    ),
+            );
+        }
+        wrap.into_any_element()
+    }
+
+    fn render_combine_dialog(
+        &self,
+        t: &Tools,
+        w: &mut Window,
+        p: &sharex_theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let space = w.viewport_size();
+        let dialog_w = (f32::from(space.width) - 28.).clamp(480., 1160.);
+        let dialog_h = (f32::from(space.height) - 28.).clamp(460., 780.);
+        let wide_body = dialog_w >= 760.;
+        let o = t.options;
+        let count = t.selected.len();
+        let count_text = format!("{count} {}", trx(if count == 1 { "image" } else { "images" }));
+
+        let mut strip = div()
+            .id("source-list")
+            .size_full()
+            .overflow_x_scroll()
+            .track_scroll(&t.strip)
+            .p(px(8.))
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                let d = e.delta.pixel_delta(px(60.));
+                if d.x == px(0.)
+                    && d.y != px(0.)
+                    && let Some(t) = &this.tools
+                {
+                    let mut offset = t.strip.offset();
+                    offset.x += d.y;
+                    t.strip.set_offset(offset);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }));
+
+        let selected_bg = sharex_theme::approach(p.background_panel, p.accent, 0.16);
+        for (pos, &i) in t.selected.iter().enumerate() {
+            let (name, thumb, (width, height)) = if let Some(tab) = self.tabs.get(i) {
+                let doc = &tab.view.read(cx).editor.document;
+                (
+                    title(tab, cx),
+                    tab.thumb.clone(),
+                    (doc.width(), doc.height()),
+                )
+            } else {
+                let extra = &t.extras[i - self.tabs.len()];
+                (
+                    extra.name.clone(),
+                    extra.thumb.clone(),
+                    extra.image.dimensions(),
+                )
+            };
+            let is_selected = t.marked.contains(&i);
+            let accent = hsla(p.accent);
+            let tip: SharedString = format!("{name}\n{width} × {height} px").into();
+            let title_box: AnyElement = if o.captions {
+                sharex_ui::form::text_box_frame(true, p)
+                    .w_full()
+                    .h(px(28.))
+                    .px(px(6.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(t) = &mut this.tools {
+                                t.menu = None;
+                                t.open_combo = None;
+                                if t.marked.as_slice() != [i] {
+                                    t.mark(i, false, false);
+                                    cx.notify();
+                                }
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id(("card-title-wrap", i))
+                            .w_full()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(sharex_ui::text_menu::input(
+                                Input::new(&t.titles[i]).appearance(false).px_0().py_0(),
+                                &t.titles[i],
+                            )),
+                    )
+                    .into_any_element()
+            } else {
+                let current = t.titles[i].read(cx).value();
+                sharex_ui::form::text_box_frame(false, p)
+                    .w_full()
+                    .h(px(28.))
+                    .px(px(6.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_color(hsla(p.text_disabled))
+                            .child(if current.is_empty() {
+                                trx("Title").to_owned()
+                            } else {
+                                current.to_string()
+                            }),
+                    )
+                    .into_any_element()
+            };
+
+            let card = div()
+                .id(("source-row", i))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .w(px(182.))
+                .p(px(6.))
+                .rounded(px(6.))
+                .border_2()
+                .border_color(if is_selected { accent } else { hsla(p.border) })
+                .bg(hsla(if is_selected {
+                    selected_bg
+                } else {
+                    p.background_panel
+                }))
+                .cursor_pointer()
+                .tooltip(move |w, cx| sharex_ui::tooltip::Tooltip::view(tip.clone(), w, cx))
+                .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
+                    if let Some(t) = &mut this.tools {
+                        t.open_combo = None;
+                        let m = e.modifiers();
+                        t.mark(i, m.control || m.platform, m.shift);
+                        w.focus(&this.focus, cx);
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                        if let Some(t) = &mut this.tools {
+                            t.open_combo = None;
+                            if !t.marked.contains(&i) {
+                                t.mark(i, false, false);
+                            }
+                            t.menu = Some(e.position);
+                            w.focus(&this.focus, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_drag(SourceDrag(i), {
+                    let thumb = thumb.clone();
+                    move |_, _, _, cx| cx.new(|_| DragThumb(thumb.clone()))
+                })
+                .drag_over::<SourceDrag>(move |s, _, _, _| s.border_color(accent))
+                .on_drop(cx.listener(move |this, drag: &SourceDrag, w, cx| {
+                    if let Some(t) = &mut this.tools
+                        && let Some(from) = t.selected.iter().position(|n| *n == drag.0)
+                        && pos < t.selected.len()
+                        && from != pos
+                    {
+                        t.drag_group(from, pos);
+                        t.after_list_changed(&this.tabs, w, cx);
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(112.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(ImageSource::Render(thumb))
+                                .w(px(164.))
+                                .h(px(112.))
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(4.))
+                                .left(px(4.))
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .bg(sharex_ui::accent_gradient(p))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(p.accent_foreground))
+                                .child((pos + 1).to_string()),
+                        ),
+                )
+                .child(title_box)
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.))
+                        .opacity(0.8)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(10.))
+                        .opacity(0.55)
+                        .whitespace_nowrap()
+                        .child(format!("{width} × {height} px")),
+                );
+            strip = strip.child(card);
+        }
+
+        let strip_well = div()
+            .id("combine-strip-well")
+            .flex_none()
+            .w_full()
+            .h(px(238.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(hsla(p.border))
+            .bg(hsla(p.background_toolbar))
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                    if let Some(t) = &mut this.tools {
+                        t.open_combo = None;
+                        t.menu = Some(e.position);
+                        w.focus(&this.focus, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(strip);
+
+        let remove_enabled = !t.marked.is_empty() && !self.busy;
+        let show_restore = t.selected.len() < t.titles.len();
+        let strip_actions = div()
+            .flex_none()
+            .mt(px(8.))
+            .mb(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                dialog_button("add", "Add...", false, !self.busy, 90., p).when(
+                    !self.busy,
+                    |b| b.on_click(cx.listener(|this, _, w, cx| this.files(w, cx))),
+                ),
+            )
+            .child(
+                dialog_button("remove-selected", "Remove", false, remove_enabled, 90., p).when(
+                    remove_enabled,
+                    |b| {
+                        b.on_click(cx.listener(|this, _, w, cx| {
+                            if let Some(t) = &mut this.tools {
+                                w.focus(&this.focus, cx);
+                                t.strip_action(StripAction::Remove, w, cx);
+                                t.after_list_changed(&this.tabs, w, cx);
+                            }
+                        }))
+                    },
+                ),
+            )
+            .when(show_restore, |row| {
+                row.child(
+                    dialog_button("restore-images", "Restore images", false, !self.busy, 110., p)
+                        .when(!self.busy, |b| {
+                            b.on_click(cx.listener(|this, _, w, cx| {
+                                if let Some(t) = &mut this.tools {
+                                    w.focus(&this.focus, cx);
+                                    t.strip_action(StripAction::Restore, w, cx);
+                                    t.after_list_changed(&this.tabs, w, cx);
+                                }
+                            }))
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .ml(px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .opacity(0.75)
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(trx(
+                        "Drag to arrange the order. Ctrl/Shift+click selects several; right-click for more.",
+                    )),
+            );
+
+        let layout_combo = self.render_combine_combo(
+            CombineCombo::Layout,
+            "combine-layout",
+            "combine-layout-list",
+            &["Side by side (horizontal)", "Stacked (vertical)"],
+            usize::from(o.vertical),
+            !self.busy,
+            t.open_combo == Some(CombineCombo::Layout),
+            w,
+            p,
+            cx,
+            |this, idx, _, _| {
+                if let Some(t) = &mut this.tools {
+                    t.options.vertical = idx == 1;
+                }
+            },
+        );
+        let bg_index = match o.paper {
+            Paper::White => 0,
+            Paper::Gray => 1,
+            Paper::Dark => 2,
+            Paper::Transparent => 3,
+        };
+        let bg_combo = self.render_combine_combo(
+            CombineCombo::Background,
+            "combine-background",
+            "combine-background-list",
+            &["White", "Light gray", "Dark", "Transparent"],
+            bg_index,
+            !self.busy,
+            t.open_combo == Some(CombineCombo::Background),
+            w,
+            p,
+            cx,
+            |this, idx, _, _| {
+                if let Some(t) = &mut this.tools {
+                    t.options.paper = match idx {
+                        1 => Paper::Gray,
+                        2 => Paper::Dark,
+                        3 => Paper::Transparent,
+                        _ => Paper::White,
+                    };
+                }
+            },
+        );
+        let title_items: Vec<&str> = COMBINE_TITLE_PRESETS.iter().map(|(n, _)| *n).collect();
+        let titles_combo = self.render_combine_combo(
+            CombineCombo::Titles,
+            "combine-titles",
+            "combine-titles-list",
+            &title_items,
+            t.title_preset.min(CUSTOM_PRESET_INDEX),
+            o.captions && !self.busy,
+            t.open_combo == Some(CombineCombo::Titles),
+            w,
+            p,
+            cx,
+            |this, idx, w, cx| {
+                if let Some(t) = &mut this.tools {
+                    t.title_preset = idx.min(CUSTOM_PRESET_INDEX);
+                    t.apply_title_preset(&this.tabs, w, cx);
+                }
+            },
+        );
+
+        let option_row = |label: &str, control: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .mb(px(8.))
+                .child(
+                    div()
+                        .w(px(94.))
+                        .flex_none()
+                        .text_color(hsla(p.text))
+                        .child(trx(label).to_owned()),
+                )
+                .child(div().flex_1().min_w_0().child(control))
+        };
+
+        let entity = cx.entity().downgrade();
+        let make_check = |id: &'static str,
+                          label: &str,
+                          checked: bool,
+                          toggle: fn(&mut Options, bool)| {
+            let entity = entity.clone();
+            sharex_ui::form::check_box(
+                id,
+                trx(label).to_owned(),
+                checked,
+                !self.busy,
+                p,
+                move |next, w, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if let Some(t) = &mut this.tools {
+                            t.open_combo = None;
+                            toggle(&mut t.options, next);
+                        }
+                        w.focus(&this.focus, cx);
+                        cx.notify();
+                    });
+                },
+            )
+        };
+
+        let check_titles = make_check("combine-show-titles", "Show titles", o.captions, |o, v| {
+            o.captions = v
+        });
+        let check_numbers = make_check(
+            "combine-show-numbers",
+            "Number images (1, 2, 3...)",
+            o.numbers,
+            |o, v| o.numbers = v,
+        );
+        let check_shadow =
+            make_check("combine-shadow", "Shadow", o.shadow, |o, v| o.shadow = v).tooltip(
+                |w, cx| {
+                    sharex_ui::tooltip::Tooltip::view(
+                        trx("Soft drop shadow behind every image").into(),
+                        w,
+                        cx,
+                    )
+                },
+            );
+        let check_resize = make_check(
+            "combine-resize",
+            if o.vertical {
+                "Same width"
+            } else {
+                "Same height"
+            },
+            o.resize,
+            |o, v| o.resize = v,
+        )
+        .tooltip(|w, cx| {
+            sharex_ui::tooltip::Tooltip::view(
+                trx("Scale the larger images down to the smallest one so they line up (never scales up)")
+                    .into(),
+                w,
+                cx,
+            )
+        });
+
+        let options_col = div()
+            .flex_none()
+            .when(wide_body, |d| d.w(px(360.)))
+            .when(!wide_body, |d| d.w_full())
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .mb(px(8.))
+                    .child(trx("Options")),
+            )
+            .child(option_row("Layout", layout_combo))
+            .child(option_row("Background", bg_combo))
+            .child(option_row(
+                "Spacing (px)",
+                combine_number_box("combine-spacing", &t.fields[0].1, p, cx).into_any_element(),
+            ))
+            .child(option_row(
+                "Margin (px)",
+                combine_number_box("combine-margin", &t.fields[1].1, p, cx).into_any_element(),
+            ))
+            .child(option_row("Titles", titles_combo))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(16.))
+                    .mt(px(2.))
+                    .child(check_titles)
+                    .child(check_numbers),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(16.))
+                    .child(check_shadow)
+                    .child(check_resize),
+            )
+            .when_some(self.error.as_ref(), |col, err| {
+                col.child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(12.))
+                        .text_color(hsla(p.status_error))
+                        .child(trx(err).to_owned()),
+                )
+            });
+
+        let preview_w = if wide_body {
+            (dialog_w - 32. - 360. - 16. - 16.).max(140.)
+        } else {
+            (dialog_w - 32. - 16.).max(140.)
+        };
+        let preview_h = if wide_body {
+            (dialog_h - 32. - 24. - 238. - 48. - 44. - 64.).max(120.)
+        } else {
+            220.
+        };
+        let preview_center: AnyElement = if let Some(prev) = &t.preview {
+            let (x, y) = (prev.dimensions.0 as f32, prev.dimensions.1 as f32);
+            let dpi_scale = w.scale_factor();
+            let scale = preview_scale(preview_w / x, preview_h / y, dpi_scale);
+            div()
+                .id("combine-preview-image")
+                .cursor_pointer()
+                .tooltip(|w, cx| {
+                    sharex_ui::tooltip::Tooltip::view(trx("Click preview to zoom").into(), w, cx)
+                })
+                .on_click(cx.listener(|this, _, w, cx| {
+                    if let Some(t) = &mut this.tools {
+                        t.open_combo = None;
+                        t.expanded = true;
+                    }
+                    w.focus(&this.focus, cx);
+                    cx.notify();
+                }))
+                .child(
+                    img(ImageSource::Render(prev.image.clone()))
+                        .w(px(x * scale))
+                        .h(px(y * scale)),
+                )
+                .into_any_element()
+        } else if self.rendering {
+            div()
+                .text_color(hsla(p.text_secondary))
+                .opacity(0.75)
+                .child(trx("Preparing images…"))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let preview_info = if let Some(prev) = &t.preview {
+            format!("{} × {} px", prev.dimensions.0, prev.dimensions.1)
+        } else if t.selected.is_empty() {
+            trx("Add at least one image.").to_owned()
+        } else if let Some(err) = &self.error {
+            trx(err).to_owned()
+        } else {
+            String::new()
+        };
+
+        let preview_col = div()
+            .flex_1()
+            .min_w_0()
+            .min_h(px(200.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .mb(px(8.))
+                    .child(trx("Preview")),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(160.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .overflow_hidden()
+                    .p(px(8.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(sharex_ui::fields::checkered(p.checker_base, p.checker_alt))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .w_full()
+                            .min_h_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(preview_center),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .mt(px(6.))
+                            .text_size(px(13.))
+                            .text_color(hsla(p.text))
+                            .child(preview_info),
+                    ),
+            );
+
+        let ready = !t.selected.is_empty() && !self.rendering && !self.busy && self.error.is_none();
+        let footer = div()
+            .flex_none()
+            .mt(px(12.))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                dialog_button("apply", "Combine", true, ready, 100., p).when(ready, |b| {
+                    b.on_click(cx.listener(|this, _, w, cx| this.process(w, cx)))
+                }),
+            )
+            .child(
+                dialog_button("cancel", "Cancel", false, !self.busy, 100., p).when(
+                    !self.busy,
+                    |b| b.on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx))),
+                ),
+            );
+
+        let panel = div()
+            .relative()
+            .w(px(dialog_w))
+            .h(px(dialog_h))
+            .max_w_full()
+            .max_h_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(hsla(p.border))
+            .bg(hsla(p.background_main))
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .mb(px(8.))
+                    .child(count_text),
+            )
+            .child(strip_well)
+            .child(strip_actions)
+            .child(
+                div()
+                    .id("combine-body")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .when(!wide_body, |d| d.flex_col().overflow_y_scroll())
+                    .gap(px(16.))
+                    .child(options_col)
+                    .child(preview_col),
+            )
+            .child(footer)
+            .when(self.busy, |panel| {
+                panel.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(8.))
+                        .bg(rgba(0x0000006E))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(hsla(p.border))
+                                .bg(hsla(p.background_panel))
+                                .px(px(28.))
+                                .py(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(trx("Processing...")),
+                        ),
+                )
+            });
+
+        let mut overlay = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(hsla(p.overlay_modal))
+            .p(px(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(panel);
+
+        if t.open_combo.is_some() {
+            let entity = cx.entity().downgrade();
+            overlay = overlay.child(sharex_ui::dismiss::layer(
+                sharex_ui::dismiss::Kind::Popup,
+                2,
+                move |_, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if let Some(t) = &mut this.tools {
+                            t.open_combo = None;
+                        }
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+
+        if let Some(pos) = t.menu {
+            let selected_count = t.marked.len();
+            let total_count = t.selected.len();
+            let menu_row = |id: usize,
+                            label: &str,
+                            shortcut: &str,
+                            enabled: bool,
+                            action: StripAction| {
+                let hover = hsla(p.control_background_hover);
+                div()
+                    .id(("combine-menu", id))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(4.))
+                    .text_color(hsla(if enabled { p.text } else { p.text_disabled }))
+                    .when(enabled, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if let Some(t) = &mut this.tools {
+                                    t.strip_action(action, w, cx);
+                                    if !matches!(action, StripAction::All | StripAction::Rename) {
+                                        t.after_list_changed(&this.tabs, w, cx);
+                                    }
+                                }
+                            }))
+                    })
+                    .child(trx(label).to_owned())
+                    .when(!shortcut.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(hsla(p.text_disabled))
+                                .child(shortcut.to_owned()),
+                        )
+                    })
+            };
+            let menu = div()
+                .absolute()
+                .left(pos.x.min((space.width - px(250.)).max(px(0.))))
+                .top(pos.y.min((space.height - px(165.)).max(px(0.))))
+                .w(px(244.))
+                .border_1()
+                .border_color(hsla(p.border))
+                .bg(hsla(p.background_menu))
+                .p(px(5.))
+                .rounded(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(menu_row(
+                    0,
+                    "Rename title",
+                    "F2",
+                    selected_count == 1 && o.captions,
+                    StripAction::Rename,
+                ))
+                .child(menu_row(
+                    1,
+                    "Remove",
+                    "Del",
+                    selected_count > 0,
+                    StripAction::Remove,
+                ))
+                .child(menu_row(
+                    2,
+                    "Remove Unselected Images",
+                    "",
+                    selected_count > 0 && selected_count < total_count,
+                    StripAction::Keep,
+                ))
+                .child(div().h(px(1.)).my(px(3.)).bg(hsla(p.separator)))
+                .child(menu_row(
+                    3,
+                    "Select all",
+                    "Ctrl+A",
+                    total_count > 0,
+                    StripAction::All,
+                ));
+
+            overlay = overlay.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(t) = &mut this.tools {
+                                t.menu = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(t) = &mut this.tools {
+                                t.menu = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(menu),
+            );
+        }
+
+        overlay.into_any_element()
+    }
+
+    fn dialog(
+        &self,
+        w: &mut Window,
+        p: &sharex_theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.saving_all.is_none()
+            && !self.prompt
+            && let Some(t) = &self.tools
+            && t.options.mode == Mode::Combine
+            && !t.expanded
+        {
+            return self.render_combine_dialog(t, w, p, cx);
+        }
         let mut card = div()
             .rounded(px(10.))
             .border_1()
@@ -2473,7 +3644,7 @@ impl Render for Tabs {
                         ("right", true) => Some(StripAction::Right),
                         ("delete", false) => Some(StripAction::Remove),
                         ("f2", false) => Some(StripAction::Rename),
-                        ("escape", _) if t.menu.take().is_some() => {
+                        ("escape", _) if t.open_combo.take().is_some() || t.menu.take().is_some() => {
                             cx.notify();
                             cx.stop_propagation();
                             return;
@@ -2482,6 +3653,9 @@ impl Render for Tabs {
                     };
                     if let Some(action) = action {
                         t.strip_action(action, w, cx);
+                        if !matches!(action, StripAction::All | StripAction::Rename) {
+                            t.after_list_changed(&this.tabs, w, cx);
+                        }
                         cx.stop_propagation();
                         return;
                     }
@@ -2656,6 +3830,9 @@ impl Render for Tabs {
                 .on_click(cx.listener(|this, _, w, cx| this.show_tools(Mode::Combine, w, cx))),
             );
         if blocked {
+            if let Some(tools) = &mut self.tools {
+                tools.sync_custom_preset(cx);
+            }
             self.schedule_preview(w, cx);
             if let Some(tools) = &mut self.tools
                 && tools.expanded
@@ -3589,6 +4766,68 @@ mod tests {
             assert!(tabs.tools.is_none());
             assert_eq!(tabs.tabs.len(), 3);
             assert_eq!(tabs.active, 2);
+        });
+    }
+
+    #[gpui::test]
+    fn combine_title_presets_and_single_image_match_csharp_behavior(cx: &mut TestAppContext) {
+        let (root, cx) = setup(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+        root.update_in(cx, |tabs, w, cx| {
+            tabs.preview_delay = std::time::Duration::ZERO;
+            tabs.add(request(11), w, cx);
+            tabs.add(request(22), w, cx);
+            tabs.show_tools(Mode::Combine, w, cx);
+            let t = tabs.tools.as_mut().unwrap();
+            assert_eq!(t.title_preset, 0);
+            assert_eq!(t.marked, vec![1]);
+            assert_eq!(t.titles[0].read(cx).value().as_ref(), "Expected");
+            assert_eq!(t.titles[1].read(cx).value().as_ref(), "Actual");
+
+            // Reordering with a non-custom preset keeps positional preset titles.
+            t.drag_group(1, 0);
+            t.after_list_changed(&tabs.tabs, w, cx);
+            assert_eq!(t.selected, [1, 0]);
+            assert_eq!(t.titles[1].read(cx).value().as_ref(), "Expected");
+            assert_eq!(t.titles[0].read(cx).value().as_ref(), "Actual");
+
+            // Manual edit switches preset to Custom so subsequent reorders preserve it.
+            t.titles[1].update(cx, |s, cx| s.set_value("My Custom", w, cx));
+            t.sync_custom_preset(cx);
+            assert!(t.is_custom_preset());
+            t.drag_group(0, 1);
+            t.after_list_changed(&tabs.tabs, w, cx);
+            assert_eq!(t.titles[1].read(cx).value().as_ref(), "My Custom");
+        });
+        // Render wide & narrow layouts, plus open combo & context menu, with zero panics.
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        cx.run_until_parked();
+        root.update_in(cx, |tabs, _, _| {
+            let t = tabs.tools.as_mut().unwrap();
+            assert!(t.preview.is_some());
+            t.options.captions = true;
+            t.open_combo = Some(super::CombineCombo::Titles);
+            t.menu = Some(gpui::point(gpui::px(120.), gpui::px(120.)));
+        });
+        cx.simulate_resize(gpui::size(gpui::px(680.), gpui::px(560.)));
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        // Removing down to 1 image still previews and combines cleanly like C# CombineTabsWindow.
+        root.update_in(cx, |tabs, w, cx| {
+            let t = tabs.tools.as_mut().unwrap();
+            t.open_combo = None;
+            t.menu = None;
+            t.mark(0, false, false);
+            t.strip_action(StripAction::Remove, w, cx);
+            assert_eq!(t.selected.len(), 1);
+        });
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        cx.run_until_parked();
+        root.update_in(cx, |tabs, w, cx| {
+            assert!(tabs.has_current_preview(cx));
+            tabs.process(w, cx);
+            assert_eq!(tabs.tabs.len(), 3);
         });
     }
 }
