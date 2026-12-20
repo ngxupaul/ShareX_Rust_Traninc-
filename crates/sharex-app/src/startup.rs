@@ -102,6 +102,52 @@ pub fn set(enable: bool, cx: &mut App) {
     refresh(cx);
 }
 
+/// Persisted in `ApplicationConfig.other` once TRANINC has enabled Start with Windows on first run, so a user who
+/// later turns it off keeps it off.
+pub const DEFAULT_APPLIED_KEY: &str = "TranincStartupDefaultApplied";
+
+/// Whether first-run startup initialization should turn on the system startup entry.
+pub fn should_enable_by_default(already_applied: bool, sandbox: bool, state: Option<StartupState>) -> bool {
+    !already_applied && !sandbox && matches!(state, Some(StartupState::Disabled))
+}
+
+/// TRANINC: enable "Run ShareX when Windows starts" by default on first run (outside `-sandbox`), once per config,
+/// without overriding Task Manager (`DisabledByUser`), policy, or a user who later turns it off.
+/// Returns `true` when `config` was updated and should be saved.
+pub fn apply_default_on_first_run(config: &mut sharex_core::settings::ApplicationConfig, sandbox: bool) -> bool {
+    if sandbox {
+        return false;
+    }
+    let applied = config
+        .other
+        .get(DEFAULT_APPLIED_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if applied {
+        return false;
+    }
+    let current = match sys::state() {
+        Ok(state) => Some(state),
+        Err(e) => {
+            log::warn!("cannot read startup state for TRANINC default: {e}");
+            None
+        }
+    };
+    if should_enable_by_default(applied, sandbox, current) {
+        if let Err(e) = sys::set(true) {
+            log::warn!("cannot enable Start with Windows by default: {e}");
+            return false;
+        }
+        log::info!("TRANINC: enabled Start with Windows by default");
+    } else if current.is_none() {
+        return false;
+    }
+    config
+        .other
+        .insert(DEFAULT_APPLIED_KEY.into(), serde_json::Value::Bool(true));
+    true
+}
+
 /// The error box (`Exception.ShowError`), over the active window once the current update is done.
 fn show_error(message: String, cx: &mut App) {
     cx.defer(move |cx| crate::message_box::show_over_active(crate::message_box::MessageBox::error(message), |_, _, _| {}, cx));
@@ -110,6 +156,29 @@ fn show_error(message: String, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_startup_enables_only_once_when_disabled_outside_sandbox() {
+        assert!(should_enable_by_default(false, false, Some(StartupState::Disabled)));
+        assert!(!should_enable_by_default(true, false, Some(StartupState::Disabled)));
+        assert!(!should_enable_by_default(false, true, Some(StartupState::Disabled)));
+        assert!(!should_enable_by_default(false, false, Some(StartupState::Enabled)));
+        assert!(!should_enable_by_default(false, false, Some(StartupState::DisabledByUser)));
+        assert!(!should_enable_by_default(false, false, Some(StartupState::DisabledByPolicy)));
+        assert!(!should_enable_by_default(false, false, Some(StartupState::EnabledByPolicy)));
+        assert!(!should_enable_by_default(false, false, None));
+    }
+
+    #[test]
+    fn apply_default_is_a_noop_in_sandbox_or_once_applied() {
+        let mut config = sharex_core::settings::ApplicationConfig::default();
+        assert!(!apply_default_on_first_run(&mut config, true));
+        assert!(!config.other.contains_key(DEFAULT_APPLIED_KEY));
+        config
+            .other
+            .insert(DEFAULT_APPLIED_KEY.into(), serde_json::Value::Bool(true));
+        assert!(!apply_default_on_first_run(&mut config, false));
+    }
 
     #[test]
     fn the_startup_option_names_windows_only_on_windows() {

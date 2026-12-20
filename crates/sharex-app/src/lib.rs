@@ -740,6 +740,9 @@ pub fn run_detected(options: StartOptions, startup: sharex_core::paths::Personal
     .detach();
     state.paths.create_folders(&state.screenshots_folder());
     integration::register_missing_file_types(state.paths.portable, state.paths.sandbox);
+    if startup::apply_default_on_first_run(&mut state.config, state.paths.sandbox) {
+        state.save();
+    }
     let silent = options.silent || state.config.silent_run;
     let start_screen = start_screen::should_show(&state.config, state.paths.sandbox);
     cx.set_global(state);
