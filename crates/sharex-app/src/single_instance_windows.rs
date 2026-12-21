@@ -70,7 +70,9 @@ fn windows() -> Vec<Opener> {
         }),
     ];
     #[cfg(feature = "routes-ui")]
-    windows.push(("destination routes", crate::destination_routes::open));
+    windows.push(("destination routes", |cx| {
+        crate::upload::with_disable_upload_policy_for_test(false, || crate::destination_routes::open(cx));
+    }));
     windows
 }
 

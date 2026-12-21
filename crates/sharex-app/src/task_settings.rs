@@ -2908,8 +2908,8 @@ mod tests {
         }
         let ocr = task.capture().ocr_options;
         assert!(ocr.silent && ocr.auto_copy && ocr.close_window_after_opening_service_link);
-        // The window's own options are kept.
-        assert!(ocr.separate_paragraphs && ocr.service_links.len() == 6);
+        // The window's own options are kept (TRANINC leaves online OCR service links empty by default).
+        assert!(ocr.separate_paragraphs && ocr.service_links.is_empty());
     }
 
     #[test]

@@ -5,10 +5,10 @@ name: Rust
 # hand and a pull request labelled `ci:full` test the full workspace.
 on:
   push:
-    branches: [rust]
+    branches: [rust, traninc/main]
     paths: ["crates/**", "benchmarking/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml", ".github/scripts/**", "scripts/third-party-notices.py", "packaging/ThirdPartyNotices.txt", "packaging/licenses/**", "legacy/**", "docs/rust/DIFFERENCES.md", "scripts/check-differences.sh"]
   pull_request:
-    branches: [rust]
+    branches: [rust, traninc/main]
     types: [opened, synchronize, reopened, labeled]
     paths: ["crates/**", "benchmarking/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml", ".github/scripts/**", "scripts/third-party-notices.py", "packaging/ThirdPartyNotices.txt", "packaging/licenses/**", "legacy/**", "docs/rust/DIFFERENCES.md", "scripts/check-differences.sh"]
   schedule:
@@ -119,7 +119,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-ci
-          save-if: ${{ github.ref == 'refs/heads/rust' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+          save-if: ${{ (github.ref == 'refs/heads/rust' || github.ref == 'refs/heads/traninc/main') && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
 
       - name: Check third-party notices are current
         if: runner.os == 'Linux'

@@ -14,6 +14,8 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("sharex-app/src/sys/windows.rs", "place_popup", "runs in a task after the update"),
     ("sharex-app/src/sys/windows.rs", "show_popup_at", "called from tasks, outside updates"),
     ("sharex-app/src/sys/windows.rs", "set_foreground", "called from tasks, outside updates"),
+    ("sharex-app/src/sys/windows.rs", "follow_capture_toolbar", "moves reused capture editor to toolbar monitor from post-capture task"),
+    ("sharex-app/src/sys/windows.rs", "restore_last_external", "activates an external non-GPUI window before ActiveWindow capture"),
     ("sharex-app/src/platform.rs", "hide_window_now", "SetWindowPos hide of a window that is going: no size or move"),
     ("sharex-ui/src/sys/native.rs", "set_topmost", "z-order only (no move, size or activation)"),
     ("sharex-ui/src/sys/native.rs", "attach", "z-order only (no move, size or activation)"),

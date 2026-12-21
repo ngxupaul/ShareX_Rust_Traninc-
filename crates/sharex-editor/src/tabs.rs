@@ -9,6 +9,7 @@ use gpui::component::input::{Input, InputState};
 use gpui::{prelude::FluentBuilder, *};
 use image::RgbaImage;
 use sharex_annotate::EditorOptions;
+use sharex_ui::text_undo::SetText as _;
 use sharex_ui::{Theme, hsla, window_place::TargetScreen};
 use std::{path::PathBuf, sync::Arc};
 
@@ -215,7 +216,8 @@ struct Tabs {
 struct SourceDrag(usize);
 struct DragThumb(Arc<RenderImage>);
 impl Render for DragThumb {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        sharex_ui::border::set_scale(w);
         img(ImageSource::Render(self.0.clone()))
             .w(px(66.))
             .h(px(48.))
@@ -522,18 +524,18 @@ impl Tools {
         self.scaling_suggested = scaled;
         self.options.resize = scaled;
         self.options.antialias = scaled;
-        self.fields[0].1.update(cx, |s, cx| {
-            s.set_value(if scaled { "25" } else { "10" }, w, cx)
-        });
-        self.fields[1].1.update(cx, |s, cx| {
-            s.set_value(if scaled { "30" } else { "4" }, w, cx)
-        });
+        self.fields[0]
+            .1
+            .set_text(if scaled { "25" } else { "10" }, w, cx);
+        self.fields[1]
+            .1
+            .set_text(if scaled { "30" } else { "4" }, w, cx);
     }
 
     fn reset_alignment(&mut self, w: &mut Window, cx: &mut Context<Tabs>) {
         self.options.align = false;
         for (_, field) in &self.fields[2..4] {
-            field.update(cx, |s, cx| s.set_value("0", w, cx));
+            field.set_text("0", w, cx);
         }
     }
 
@@ -551,7 +553,7 @@ impl Tools {
                 .ok()
                 .and_then(i64::checked_neg)
                 .unwrap_or_default();
-            field.update(cx, |s, cx| s.set_value(value.to_string(), w, cx));
+            field.set_text(value.to_string(), w, cx);
         }
     }
 
@@ -597,7 +599,7 @@ impl Tools {
             if let Some(slot) = self.preset_texts.get_mut(id) {
                 *slot = text.clone();
             }
-            self.titles[id].update(cx, |s, cx| s.set_value(text, w, cx));
+            self.titles[id].set_text(text, w, cx);
         }
     }
 
@@ -1379,9 +1381,7 @@ impl Tabs {
                                     for (i, v) in
                                         [stats.offset.0, stats.offset.1].into_iter().enumerate()
                                     {
-                                        tool.fields[2 + i]
-                                            .1
-                                            .update(cx, |s, cx| s.set_value(v.to_string(), w, cx));
+                                        tool.fields[2 + i].1.set_text(v.to_string(), w, cx);
                                     }
                                     tool.key = Some(tool.key(cx));
                                 }
@@ -1671,7 +1671,7 @@ fn combine_number_box(
         move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
             let current = state.read(cx).value().trim().parse::<i64>().unwrap_or(0);
             let next = (current + delta).clamp(0, 500);
-            state.update(cx, |s, cx| s.set_value(next.to_string(), w, cx));
+            state.set_text(next.to_string(), w, cx);
             let _ = entity.update(cx, |_, cx| cx.notify());
         }
     };
@@ -1837,7 +1837,7 @@ impl Tabs {
         let count_text = format!("{count} {}", trx(if count == 1 { "image" } else { "images" }));
 
         let mut strip = div()
-            .id("source-list")
+            .id("combine-source-list")
             .size_full()
             .overflow_x_scroll()
             .track_scroll(&t.strip)
@@ -2894,20 +2894,13 @@ impl Tabs {
             }
             let combine = t.options.mode == Mode::Combine;
             let mut list = div()
-                .id("source-list")
+                .id("compare-source-list")
                 .flex()
-                .when(combine, |d| {
-                    d.overflow_x_scroll()
-                        .track_scroll(&t.strip)
-                        .h(px(if t.options.captions { 205. } else { 169. }))
-                })
-                .when(!combine, |d| {
-                    d.flex_col()
-                        .overflow_y_scroll()
-                        .max_h(px(
-                            (f32::from(w.viewport_size().height) - 370.).clamp(80., 255.)
-                        ))
-                })
+                .flex_col()
+                .overflow_y_scroll()
+                .max_h(px(
+                    (f32::from(w.viewport_size().height) - 370.).clamp(80., 255.)
+                ))
                 .gap(px(8.));
             let order = t
                 .selected
@@ -3296,7 +3289,7 @@ impl Tabs {
                                         } else {
                                             values.get(n).copied().unwrap_or("").to_string()
                                         };
-                                        t.titles[i].update(cx, |s, cx| s.set_value(text, w, cx));
+                                        t.titles[i].set_text(text, w, cx);
                                     }
                                     cx.notify();
                                 }
@@ -3607,6 +3600,7 @@ impl Tabs {
 
 impl Render for Tabs {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sharex_ui::border::set_scale(w);
         let theme = Theme::get(cx).clone();
         let p = &theme.palette;
         let mut root = div()

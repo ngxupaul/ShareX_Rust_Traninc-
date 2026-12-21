@@ -13,7 +13,15 @@ const CRATES: &[&str] = &["sharex-ui", "sharex-app", "sharex-history-ui", "share
 
 /// Viewers left without the step, each with why: the file (relative to `crates/`), the viewer's element id (or its
 /// handle's name when it has no id), and the reason.
-const ALLOWED: &[(&str, &str, &str)] = &[];
+const ALLOWED: &[(&str, &str, &str)] = &[
+    ("sharex-app/src/actions_toolbar.rs", "dock-actions", "horizontal docked TRANINC capture toolbar strip"),
+    ("sharex-editor/src/tabs.rs", "combine-source-list", "horizontal Combine thumbnail strip with custom wheel-to-horizontal on_scroll"),
+    ("sharex-editor/src/tabs.rs", "combine-body", "narrow-window vertical overflow fallback for Combine options/preview"),
+    ("sharex-editor/src/tabs.rs", "zoom-scroll", "expanded Combine/Compare full-width preview scroll container"),
+    ("sharex-editor/src/tabs.rs", "compare-source-list", "compact Compare source tab list inside modal dialog"),
+    ("sharex-editor/src/tabs.rs", "options-scroll", "narrow-window overflow fallback for Compare dialog"),
+    ("sharex-editor/src/tabs.rs", "tab-strip", "horizontal editor tab strip with custom wheel-to-horizontal on_scroll"),
+];
 
 const VIEWERS: &[&str] = &[".overflow_y_scroll()", ".overflow_x_scroll()", ".overflow_scroll()", "uniform_list("];
 

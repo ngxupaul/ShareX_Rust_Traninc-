@@ -867,19 +867,21 @@ mod preview_tests {
 
     #[test]
     fn the_preview_has_the_sub_folder_pattern() {
+        let paths = paths();
         let mut config = sharex_core::settings::ApplicationConfig::default();
         config.save_image_sub_folder_pattern = "fixed".into();
-        let preview = std::path::PathBuf::from(screenshots_folder_preview(&paths(), &config, "Error:"));
-        // The folder is a full path (`Path.GetFullPath`): on Windows `/personal` is on a drive, the application
-        // folder's, which is not the current directory's when the build folder is on another drive.
-        assert_eq!(preview, sharex_core::paths::absolute_path("/personal/ShareX/Screenshots/fixed"));
+        let parent = sharex_core::paths::absolute_path(&paths.screenshots_parent_folder(&config).to_string_lossy());
+        let preview = std::path::PathBuf::from(screenshots_folder_preview(&paths, &config, "Error:"));
+        // The folder is a full path (`Path.GetFullPath`): TRANINC defaults to Pictures\TRANINC Capture when available,
+        // otherwise `<personal>/Screenshots`.
+        assert_eq!(preview, parent.join("fixed"));
         // The default pattern names a year and a month: `2026-11`.
         config.save_image_sub_folder_pattern = "%y-%mo".into();
-        let preview = std::path::PathBuf::from(screenshots_folder_preview(&paths(), &config, "Error:"));
+        let preview = std::path::PathBuf::from(screenshots_folder_preview(&paths, &config, "Error:"));
         let last = preview.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(last.len(), 7, "{last}");
         assert_eq!(last.as_bytes()[4], b'-');
-        assert_eq!(preview.parent().unwrap(), sharex_core::paths::absolute_path("/personal/ShareX/Screenshots"));
+        assert_eq!(preview.parent().unwrap(), parent.as_path());
     }
 
     #[test]
